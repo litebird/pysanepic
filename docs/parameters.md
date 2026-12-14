@@ -9,7 +9,7 @@ so new options need no change on the litebird_sim side.
 |---|---|---|
 | `chunk_s` | 3600 | $N^{-1}$ is applied on chunks of this duration [s]; longer chunks capture lower frequencies |
 | `pad_s` | 0 | Padding added on both sides of each chunk [s], so that the FFT wrap-around falls outside the data (SANEPIC's "inpaint"); each margin is fitted by an offset not included in the maps |
-| `pad_fill` | `"zeros"` | `"zeros"` (no bias) or `"extrapolate"` (SANEPIC's linear extrapolation tapered to the chunk mean) |
+| `pad_fill` | `"zeros"` | `"zeros"` (no bias), `"extrapolate"` (SANEPIC's linear extrapolation tapered to the chunk mean) or `"inpaint"` (the margins are the mean of the noise conditional on the chunk, $-[N^{-1}]_{xx}^{-1}[N^{-1}]_{xy}\,y$) |
 | `pol` | `True` | Solve for I, Q, U, or I only |
 | `min_pol_rcond` | 1e-2 | Q/U are solved only in pixels whose polarization-angle coverage has a reciprocal condition number ≥ this (and ≥ 4 hits); elsewhere only I. 0 disables the check, as in SANEPIC |
 | `preconditioner` | `"block"` | `"block"`: exact 3×3 I/Q/U block of $P^T N^{-1} P$ per pixel; `"jacobi"`: original SANEPIC |
@@ -49,7 +49,8 @@ the wrap-around falls in the padding.
   without padding.
 - With a steep 1/f noise (e.g. $f_\text{knee}$ = 100 mHz, α = 2) the data
   drift, and padding of about one hour removes most of the edge effects;
-  `pad_fill="extrapolate"` works best there, while `"zeros"` is unbiased in all
+  `pad_fill="extrapolate"` works best there (`"inpaint"` also continues the
+  drift into the margins), while `"zeros"` is unbiased in all
   cases and is the default.
 
 See the [padding notebook](notebooks/padding) for the numbers.

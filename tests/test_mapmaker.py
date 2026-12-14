@@ -73,11 +73,43 @@ def test_padding_noiseless():
     err[0] -= err[0].mean()  # I monopole unconstrained with 1/f weights
     assert np.abs(err).max() < 1e-4 * np.abs(sky).max()
 
-    # SANEPIC's extrapolation leaves a small bias (unmodelled padding shape)
-    res = make_maps(data, nside, coordinates="E", params=GLSParameters(pad_fill="extrapolate", **common))
-    err = res.maps[:, good] - sky[:, good]
-    err[0] -= err[0].mean()
-    assert np.median(np.abs(err)) < 1e-2 * 1e-4
+    # SANEPIC's extrapolation and the inpainting leave a small bias (unmodelled padding shape)
+    for fill in ("extrapolate", "inpaint"):
+        res = make_maps(data, nside, coordinates="E", params=GLSParameters(pad_fill=fill, **common))
+        err = res.maps[:, good] - sky[:, good]
+        err[0] -= err[0].mean()
+        assert np.median(np.abs(err)) < 1e-2 * 1e-4, fill
+
+
+@pytest.mark.parametrize("flagged", [False, True])
+def test_inpaint_padding_is_the_conditional_mean(flagged):
+    """pad_fill="inpaint": x = -[N^-1]_xx^-1 [N^-1]_xy y, with dense matrices.
+
+    N^-1 is the principal block (chunk + margins) of the circulant precision on
+    the FFT grid, as in the GLS; flagged samples are missing too and kept."""
+    from pysanepic.mapmaker import _pad
+
+    n, m, nfft = 150, 20, 200
+    rng = np.random.default_rng(3)
+    w = one_over_f_weights(nfft, 10.0, 1.0, 0.5, 2.0)
+    tod = np.cumsum(rng.standard_normal(n)) + 0.05 * np.arange(n)  # drifting data
+    flags = np.zeros(n, bool)
+    if flagged:
+        flags[[0, 60, 61, 62, n - 1]] = True
+    out = _pad(tod, m, "inpaint", w, nfft, flags if flagged else None)
+
+    kernel = np.fft.irfft(w, nfft)
+    Q = kernel[(np.arange(nfft)[:, None] - np.arange(nfft)[None, :]) % nfft][: n + 2 * m, : n + 2 * m]
+    x = np.ones(n + 2 * m, bool)
+    x[m : m + n] = flags
+    y = np.zeros(n + 2 * m)
+    y[m : m + n] = tod
+    expected = -np.linalg.solve(Q[np.ix_(x, x)], Q[np.ix_(x, ~x)] @ y[~x])
+    margins = np.r_[np.arange(m), np.arange(m + n, n + 2 * m)]
+    expected = expected[np.isin(np.flatnonzero(x), margins)]
+    # CG to a squared relative residual of 1e-12, with a steep 1/f: ~1e-5 on x
+    np.testing.assert_allclose(out[margins], expected, rtol=0, atol=1e-4 * np.abs(expected).max())
+    np.testing.assert_array_equal(out[m : m + n], tod)  # the chunk, flagged samples included, is unchanged
 
 
 def test_pixel_input_and_generator():

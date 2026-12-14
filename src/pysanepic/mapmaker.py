@@ -567,11 +567,14 @@ class GLSParameters:
         applying N^-1, to avoid the wrap-around of the FFT (SANEPIC's "inpaint").
         The padding is fitted by one offset per margin ("virtual pixels", not in
         the output maps). 0 disables it.
-    pad_fill : "zeros" or "extrapolate" (SANEPIC's choice: linear extrapolation
-        tapered to the chunk mean). Zeros are exactly described by the margin
-        offsets, so they add no bias; "extrapolate" leaves a small unmodelled
+    pad_fill : "zeros", "extrapolate" (SANEPIC's choice: linear extrapolation
+        tapered to the chunk mean) or "inpaint" (the margins are the mean of
+        the noise conditional on the chunk, -[N^-1]_xx^-1 [N^-1]_xy y, with
+        the N^-1 of the GLS; flagged samples are not conditioned on; one CG
+        per chunk). Zeros are exactly described by the margin offsets, so they
+        add no bias; "extrapolate" and "inpaint" leave a small unmodelled
         signal that 1/f weighting spreads into the map, but with a steep 1/f
-        noise (drifting data) it reduces the edge effects more.
+        noise (drifting data) they reduce the edge effects more.
     pol : solve for I/Q/U (True) or I only.
     preconditioner : "block" (3x3 I/Q/U block per pixel) or "jacobi" (SANEPIC's).
     min_pol_rcond : Q/U are solved only in pixels whose polarization-angle
@@ -1131,33 +1134,48 @@ def _pixels_and_angles(d, nside, coordinates, nthreads, loc=False):
     return pix, angle, xy if loc else None
 
 
-def _pad(tod, m, fill, nfit_max=20000):
+def _pad(tod, m, fill, weights=None, nfft=None, flags=None, nthreads=1, nfit_max=20000):
     """Extend a chunk by m samples on each side so that N^-1, applied with FFTs,
     does not see the jump between its two ends (the SANEPIC "inpaint").
 
     "zeros": zero padding. "extrapolate" (SANEPIC's choice, with its bugs fixed):
     linear fit over the first/last samples, extrapolated into the margins and
     tapered with a cosine to the chunk mean, so that the two ends join
-    continuously.
+    continuously. "inpaint": the margins x are the mean of the noise
+    conditional on the chunk y, x = -[N^-1]_xx^-1 [N^-1]_xy y (the expectation
+    step of the EM algorithm with no signal estimate, m' = 0), with the N^-1 of
+    the GLS: `weights` on the FFT grid of length `nfft` >= tod.size + 2 m, the
+    samples past the margins being zeros as in the PCG. The `flags` samples of
+    the chunk are not conditioned on (missing as well), but left as they are.
+    Solved by the CG of conditional_gap_fill (draw=False).
     """
     if fill == "zeros":
         return np.concatenate([np.zeros(m), tod, np.zeros(m)])
-    if fill != "extrapolate":
-        raise ValueError(f"Unknown pad_fill {fill!r}: use 'extrapolate' or 'zeros'")
-    nfit = min(nfit_max, tod.size)
-    x = np.arange(nfit) - (nfit - 1) / 2
+    if fill == "extrapolate":
+        nfit = min(nfit_max, tod.size)
+        x = np.arange(nfit) - (nfit - 1) / 2
 
-    def fit(seg):
-        a = seg.mean()
-        return a, np.dot(seg - a, x) / np.dot(x, x)
+        def fit(seg):
+            a = seg.mean()
+            return a, np.dot(seg - a, x) / np.dot(x, x)
 
-    a_l, b_l = fit(tod[:nfit])
-    a_r, b_r = fit(tod[-nfit:])
-    left = a_l + b_l * (np.arange(-m, 0) - (nfit - 1) / 2)
-    right = a_r + b_r * (np.arange(nfit, nfit + m) - (nfit - 1) / 2)
-    mean = tod.mean()
-    taper = (1 - np.cos(np.pi * np.arange(m) / m)) / 2  # 0 far from the data, -> 1 next to it
-    return np.concatenate([(left - mean) * taper + mean, tod, (right - mean) * taper[::-1] + mean])
+        a_l, b_l = fit(tod[:nfit])
+        a_r, b_r = fit(tod[-nfit:])
+        left = a_l + b_l * (np.arange(-m, 0) - (nfit - 1) / 2)
+        right = a_r + b_r * (np.arange(nfit, nfit + m) - (nfit - 1) / 2)
+        mean = tod.mean()
+        taper = (1 - np.cos(np.pi * np.arange(m) / m)) / 2  # 0 far from the data, -> 1 next to it
+        return np.concatenate([(left - mean) * taper + mean, tod, (right - mean) * taper[::-1] + mean])
+    if fill != "inpaint":
+        raise ValueError(f"Unknown pad_fill {fill!r}: use 'zeros', 'extrapolate' or 'inpaint'")
+    n = tod.size
+    padded = np.zeros(n + 2 * m)
+    padded[m : m + n] = tod
+    missing = np.ones(n + 2 * m, bool)
+    missing[m : m + n] = False if flags is None else flags
+    filled, _ = conditional_gap_fill(padded, missing, weights, draw=False, fft_length=nfft, nthreads=nthreads)
+    padded[:m], padded[m + n :] = filled[:m], filled[m + n :]
+    return padded
 
 
 def _chunk_bounds(n, ns):
@@ -1966,6 +1984,7 @@ class _ChunkBuilder:
                 if fit.sky is not None:  # the templates are not put back
                     self.model_tod.append(_padded(det.sky, a, b, m, np.float64))
             flagged = None if det.flags is None else det.flags[a:b]
+            missing = None  # the samples the inpainting of the margins is not conditioned on
             if flagged is not None and flagged.any():
                 if self.method._local_fill:
                     filled = _fill_flagged(tod, flagged, self.flag_rng)
@@ -1973,7 +1992,18 @@ class _ChunkBuilder:
                     del filled
                 elif m:  # the padding must not use flagged TOD
                     tod = np.where(flagged, tod[~flagged].mean() if not flagged.all() else 0.0, tod)
-            self.tod.append(tod if m == 0 else _pad(tod, m, params.pad_fill))
+                    missing = flagged
+            if m == 0:
+                self.tod.append(tod)
+            elif params.pad_fill == "inpaint":
+                nfft = fast_fft_length(b - a + 2 * m)  # the FFT grid and N^-1 of the chunk in the GLS
+                key = (nfft, d.sampling_rate_hz, d.noise)
+                if key not in self.weights:
+                    self.weights[key] = d.noise.weights(nfft, d.sampling_rate_hz)
+                with self.timings.phase("padding inpainting"):
+                    self.tod.append(_pad(tod, m, "inpaint", self.weights[key], nfft, missing, self.nthreads))
+            else:
+                self.tod.append(_pad(tod, m, params.pad_fill))
             self.names.append(d.name)  # for binned_weights by name
 
     def _add_layout(self, d, flags, pix, angle, offsets, pieces):

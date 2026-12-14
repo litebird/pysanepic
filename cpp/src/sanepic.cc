@@ -12,6 +12,7 @@
 //#include "nagf04.h"
 //#include "nagg05.h"
 #include "mpi.h"
+#include "inpaint.h"
 #include <cstring>
 
 extern "C" {
@@ -154,7 +155,7 @@ void usage(char *name)
   cerr << "\t[-o <orbital dipole on>] [-e <output file>]" << endl << endl;
   cerr << "-A <nb samp opodise>   number of samples to apodise (NOT IMPLEMENTED). Those generate data are apodized (supercedes -a)\n";
   cerr << "-m <nb samp generate>  number of samples generated before (and after) data segments" << endl;
-  cerr << "-q <zero padding>      set to 1 to add zero padding and extend N-1 (default is 0)" << endl;
+  cerr << "-q <padding fill>      fill of the generated samples (-m): 0 linear extrapolation (default), 1 zeros, 2 inpainting (mean of the noise conditional on the data, -[N-1]_xx^-1 [N-1]_xy y)" << endl;
   cerr << "-B <bolo ext>          bolo field extension" << endl;
   cerr << "-d <Det number>        Number of detectors to include (if not set 1 is assumed and no detector file is used)" << endl;
   cerr << "-C <bolo name>         Add a single detector (can be repeated; see also -D)" << endl;
@@ -253,7 +254,7 @@ int main(int argc, char *argv[])
   double f_lp, f_lp_Nk, OmegaHWP;
   long napod = 0;
   long marge = 0;
-  bool zerop = 0;
+  int padfill = 0;  // -q: 0 linear extrapolation, 1 zeros, 2 inpainting
   bool PNd_ready = 0;
   bool flgdupl = 0;
   bool NORMLIN = 0;
@@ -316,7 +317,7 @@ int main(int argc, char *argv[])
       marge = atoi(optarg);
       break;
     case 'q':
-      zerop = atoi(optarg);
+      padfill = atoi(optarg);
       break;
     case 'd':
       ndet = atoi(optarg);
@@ -785,8 +786,12 @@ MPI_Barrier(MPI_COMM_WORLD);
 /// Generate data here
 //////////////////////////
 if (marge){ 
-  if (!zerop){
-	  long nfit=20000;    ///////// 500 was used
+  if (padfill == 2){
+          long iter = inpaint_margins(data, ns, marge, SpN_all + idet*nsmarg + idet*ndet*nsmarg);
+          if (iter < 0)
+              printf("WARNING: inpainting of the margins not converged, det %s, segment %ld\n", bolo.c_str(), iseg);
+  } else if (padfill == 0){
+	  long nfit = (ns < 20000) ? ns : 20000;    ///////// 500 was used; at most the segment length
 	  double aa=0;
 	  double bb=0;
 	  double tmpbb=0;
@@ -809,12 +814,12 @@ if (marge){
         for (ii=ns+marge-nfit;ii<ns+marge;ii++)
                 aa += data[ii]/double(nfit);
         for (ii=ns+marge-nfit;ii<ns+marge;ii++){
-                bb += (data[ii]-aa)*(double(ii-ns-marge-nfit)-double(nfit)/2.0);
-                tmpbb += pow((double(ii-ns-marge-nfit)-double(nfit)/2.0),2);
+                bb += (data[ii]-aa)*(double(ii-ns-marge+nfit)-double(nfit)/2.0);
+                tmpbb += pow((double(ii-ns-marge+nfit)-double(nfit)/2.0),2);
         }
         bb = bb/tmpbb;
         for (ii=ns+marge;ii<ns+2*marge;ii++)
-                data[ii] = bb*(double(ii-ns-marge-nfit)-double(nfit)/2.0) + aa;
+                data[ii] = bb*(double(ii-ns-marge+nfit)-double(nfit)/2.0) + aa;
 
 	  //// apodise
 	  double mmean = 0.0;
@@ -1186,8 +1191,8 @@ if (marge){
 
 
 
-    //// force here the extra pixels to be 0 in case zerop in on
-    if (zerop)
+    //// force here the extra pixels to be 0 in case of zero padding (-q 1)
+    if (padfill == 1)
         forceEdgePixZero(PNdtot, nhealpix, indpix, nsmpix, polar, GalBP);
 
 
@@ -1310,8 +1315,8 @@ if (marge){
 
 
 
-    //// force here the extra pixels to be 0 in case zerop in on
-    if (zerop)
+    //// force here the extra pixels to be 0 in case of zero padding (-q 1)
+    if (padfill == 1)
         forceEdgePixZero(S, nhealpix, indpix, nsmpix, polar, GalBP);
 
 
@@ -1402,8 +1407,8 @@ if (marge){
 
 
 
-    //// force here the extra pixels to be 0 in case zerop in on
-    if (zerop)
+    //// force here the extra pixels to be 0 in case of zero padding (-q 1)
+    if (padfill == 1)
         forceEdgePixZero(PtNPmatStot, nhealpix, indpix, nsmpix, polar, GalBP);
 
 
@@ -1535,8 +1540,8 @@ if (marge){
 	                    qtot[ii] = 0.0;
 
 
-          //// force here the extra pixels to be 0 in case zerop in on
-          if (zerop)
+          //// force here the extra pixels to be 0 in case of zero padding (-q 1)
+          if (padfill == 1)
               forceEdgePixZero(qtot, nhealpix, indpix, nsmpix, polar, GalBP);
 
 	        //////////////////////////// force leakage to be 0 at high galactic latitude
@@ -1629,8 +1634,8 @@ if (marge){
 	        }
 
 
-          //// force here the extra pixels to be 0 in case zerop in on
-          if (zerop && newrank == 0)
+          //// force here the extra pixels to be 0 in case of zero padding (-q 1)
+          if (padfill == 1 && newrank == 0)
               forceEdgePixZero(PtNPmatStot, nhealpix, indpix, nsmpix, polar, GalBP);
 
 

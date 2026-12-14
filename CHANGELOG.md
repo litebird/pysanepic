@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- New `pad_fill="inpaint"`, besides `"zeros"` and `"extrapolate"`: the
+  margins of a padded chunk are the mean of the noise conditional on the chunk,
+  x = -[N^-1]_xx^-1 [N^-1]_xy y, with the N^-1 of the GLS (the FFT grid of the
+  padded chunk) and the flagged samples not conditioned on, solved by the CG
+  of `conditional_gap_fill`.
+  The C++ SANEPIC has the same inpainting with `-q 2` (`cpp/src/inpaint.h`;
+  its N^-1 is circulant on the padded segment, so the two margins are one
+  gap); `-q 0`, its linear extrapolation, stays the default and `-q 1` zeros.
+
 - Calibration: the iterations after the first start the PCG from the
   unknowns of the flagged samples of the previous one (`GLS.solve`
   `flags0`, and its `info["flags"]`), not only from its map. In the e2e

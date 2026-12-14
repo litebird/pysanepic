@@ -4,3 +4,4 @@ __pycache__/
 docs/_build/
 AGENTS.md
 cluster.md
+CLAUDE.local.md
