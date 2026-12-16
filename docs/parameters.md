@@ -10,6 +10,7 @@ so new options need no change on the litebird_sim side.
 | `chunk_s` | 3600 | $N^{-1}$ is applied on chunks of this duration [s]; longer chunks capture lower frequencies |
 | `pad_s` | 0 | Padding added on both sides of each chunk [s], so that the FFT wrap-around falls outside the data (SANEPIC's "inpaint"); each margin is fitted by an offset not included in the maps |
 | `pad_fill` | `"zeros"` | `"zeros"` (no bias), `"extrapolate"` (SANEPIC's linear extrapolation tapered to the chunk mean) or `"inpaint"` (the margins are the mean of the noise conditional on the chunk, $-[N^{-1}]_{xx}^{-1}[N^{-1}]_{xy}\,y$) |
+| `pad_iterations` | 0 | With `pad_fill="inpaint"`, the global iterations after the first solve: each one inpaints the margins from the TOD minus the sky of the previous maps, $-[N^{-1}]_{xx}^{-1}[N^{-1}]_{xy}\,(y - P m')$, fixes the margin offsets to 0 and starts the PCG from the previous solution. Removes the bias of `"inpaint"`, keeps its lower noise; two usually suffice. See [padding](#padding) |
 | `pol` | `True` | Solve for I, Q, U, or I only |
 | `min_pol_rcond` | 1e-2 | Q/U are solved only in pixels whose polarization-angle coverage has a reciprocal condition number ≥ this (and ≥ 4 hits); elsewhere only I. 0 disables the check, as in SANEPIC |
 | `preconditioner` | `"block"` | `"block"`: exact 3×3 I/Q/U block of $P^T N^{-1} P$ per pixel; `"jacobi"`: original SANEPIC |
@@ -49,9 +50,18 @@ the wrap-around falls in the padding.
   without padding.
 - With a steep 1/f noise (e.g. $f_\text{knee}$ = 100 mHz, α = 2) the data
   drift, and padding of about one hour removes most of the edge effects;
-  `pad_fill="extrapolate"` works best there (`"inpaint"` also continues the
-  drift into the margins), while `"zeros"` is unbiased in all
-  cases and is the default.
+  `pad_fill="extrapolate"` and `"inpaint"` reduce the large-scale noise
+  most, but leave a bias: their margins carry a part of the sky signal (the
+  inpainting treats it as noise) that the margin offsets do not describe.
+  `"zeros"` is unbiased in all cases and is the default.
+- `pad_fill="inpaint"` with `pad_iterations=2` removes that bias and keeps
+  the lower noise. On one year of one LiteBIRD-like detector (4 Hz, nside
+  256, $f_\text{knee}$ = 100 mHz, α = 2, one-day chunks, 4 h margins), the
+  noise BB spectrum at ℓ = 2 is ~60 times below that of unpadded chunks, as
+  with the first inpainting, and the error of noiseless maps falls to that of
+  unpadded chunks (from ~5e-2 µK rms with one solve); the two iterations take
+  ~160 PCG iterations, against ~420 for the first solve. The iterations are
+  linear in the TOD: the maps of signal + noise are the sum of those of each.
 
 See the [padding notebook](notebooks/padding) for the numbers.
 

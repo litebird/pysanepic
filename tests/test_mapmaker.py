@@ -81,6 +81,79 @@ def test_padding_noiseless():
         assert np.median(np.abs(err)) < 1e-2 * 1e-4, fill
 
 
+def test_pad_iterations_remove_the_inpainting_bias():
+    """pad_iterations: the margins inpainted from the TOD minus the previous maps,
+    with fixed offsets, converge to the unbiased maps of the zero padding."""
+    nside, n, fs = 16, 120_000, 10.0
+    rng = np.random.default_rng(0)
+    sky = random_sky(rng, nside)
+    data = four_detectors(n, fs, rng, sky, nside)
+    good = make_maps(data, nside, coordinates="E", params=GLSParameters(chunk_s=1200.0, maxiter=1)).maps[1] != hp.UNSEEN
+    common = dict(chunk_s=1200.0, pad_s=300.0, pad_fill="inpaint", tol=1e-24, min_pol_rcond=0.0)
+
+    def error(res):
+        err = res.maps[:, good] - sky[:, good]
+        err[0] -= err[0].mean()  # I monopole unconstrained with 1/f weights
+        return np.abs(err).max()
+
+    first = make_maps(data, nside, coordinates="E", params=GLSParameters(**common))
+    assert first.pad_iterations is None
+    res = make_maps(data, nside, coordinates="E", params=GLSParameters(pad_iterations=3, **common))
+    assert len(res.pad_iterations) == 4 and res.pad_iterations[0] == first.iterations
+    assert res.iterations == res.pad_iterations[-1] and res.converged
+    assert res.hit_map.sum() == 4 * n
+    assert error(res) < 0.05 * error(first), (error(res), error(first))
+    # the warm start: each solve needs fewer iterations than the first one
+    assert max(res.pad_iterations[1:]) < res.pad_iterations[0]
+
+
+def test_pad_iterations_are_linear():
+    """The maps of signal + noise minus those of the signal are those of the
+    noise, at every pad iteration (each one is linear in the TOD and m')."""
+    nside, fs, chunk = 8, 10.0, 2000
+    rng = np.random.default_rng(5)
+    sky = random_sky(rng, nside)
+    shape = lambda f: 1 + (0.5 / f) ** 2
+    tot = noise_data(rng, nside, sky, fs, chunk, 6, shape, 1e-6)
+    sig = [dataclasses.replace(d, tod=iqu_tod(sky, hp.ang2pix(nside, d.pointing.theta, d.pointing.phi), d.pointing.psi + d.pol_angle_rad)) for d in tot]
+    noi = [dataclasses.replace(d, tod=t.tod - s.tod) for d, t, s in zip(tot, tot, sig)]
+    params = GLSParameters(chunk_s=chunk / fs, pad_s=50.0, pad_fill="inpaint", pad_iterations=2, tol=1e-26, min_pol_rcond=0.0)
+    maps = [make_maps(x, nside, coordinates="E", params=params).maps for x in (tot, sig, noi)]
+    seen = np.all(maps[0] != hp.UNSEEN, axis=0)
+    diff = (maps[0] - maps[1] - maps[2])[:, seen]
+    diff -= diff.mean(axis=1, keepdims=True)
+    noise = maps[2][:, seen] - maps[2][:, seen].mean(axis=1, keepdims=True)
+    assert np.abs(diff).max() < 1e-6 * np.abs(noise).max()
+
+
+def test_pad_iterations_parameters():
+    for kw, match in [
+        (dict(pad_iterations=1, pad_s=300.0, pad_fill="extrapolate"), "inpaint"),
+        (dict(pad_iterations=1, pad_fill="inpaint"), "pad_s"),
+        (dict(pad_iterations=-1, pad_s=300.0, pad_fill="inpaint"), "pad_iterations"),
+    ]:
+        with pytest.raises(ValueError, match=match):
+            GLSParameters(**kw)
+
+
+def test_inpaint_with_a_prior():
+    """_pad with prior = P m': margins inpainted from tod - prior; the chunk is unchanged."""
+    from pysanepic.mapmaker import _pad
+
+    n, m, nfft = 150, 20, 200
+    rng = np.random.default_rng(4)
+    w = one_over_f_weights(nfft, 10.0, 1.0, 0.5, 2.0)
+    tod = np.cumsum(rng.standard_normal(n))
+    prior = np.sin(np.arange(n) / 7.0)
+    out = _pad(tod, m, "inpaint", w, nfft, prior=prior)
+    np.testing.assert_array_equal(out[m : m + n], tod)
+    ref = _pad(tod - prior, m, "inpaint", w, nfft)
+    np.testing.assert_allclose(out[:m], ref[:m], rtol=0, atol=1e-12 * np.abs(ref).max())
+    np.testing.assert_allclose(out[-m:], ref[-m:], rtol=0, atol=1e-12 * np.abs(ref).max())
+    # a prior equal to the TOD leaves no noise to inpaint
+    assert np.all(_pad(tod, m, "inpaint", w, nfft, prior=tod)[:m] == 0)
+
+
 @pytest.mark.parametrize("flagged", [False, True])
 def test_inpaint_padding_is_the_conditional_mean(flagged):
     """pad_fill="inpaint": x = -[N^-1]_xx^-1 [N^-1]_xy y, with dense matrices.

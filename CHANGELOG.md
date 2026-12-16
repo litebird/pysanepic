@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+- New `GLSParameters.pad_iterations`, with `pad_fill="inpaint"`: global
+  iterations after the first solve. Each one inpaints the margins
+  conditionally on the TOD minus the sky of the previous maps m',
+  -[N^-1]_xx^-1 [N^-1]_xy (y - P m'), so that they hold the noise alone,
+  fixes the margin offsets to 0 (no virtual pixels: their samples get the new
+  GLS label `EXCLUDED`, outside the maps but with their TOD used) and starts
+  the PCG from the previous solution. It removes the bias of the inpainting
+  (the sky signal inpainted as noise) and keeps its lower large-scale noise.
+  `MapResult.pad_iterations` gives the PCG iterations of each solve. Not with
+  calibration, sky_model, templates or subpixel_order.
+  The C++ SANEPIC has the same iterations with `-W <map prefix>` (with
+  `-q 2`; the loop calls it several times, with `-I` for the warm start),
+  and new options `-T` (PCG stop criterion, default 1e-15) and `-t` (maximum
+  of PCG iterations, default 2000). Fixed in the C++: the margin offsets set
+  to 0 (`-q 1`) were the wrong pixels when the sky is not fully covered.
+  On one year of one LiteBIRD-like detector (4 Hz, nside 256, fknee 100 mHz,
+  alpha 2, 4 h margins) two iterations bring the error of noiseless maps from
+  ~5e-2 µK rms to that of unpadded chunks (~1e-4 µK), with the noise BB
+  spectrum still ~60 times below that of unpadded chunks at l = 2.
+
 - New `pad_fill="inpaint"`, besides `"zeros"` and `"extrapolate"`: the
   margins of a padded chunk are the mean of the noise conditional on the chunk,
   x = -[N^-1]_xx^-1 [N^-1]_xy y, with the N^-1 of the GLS (the FFT grid of the

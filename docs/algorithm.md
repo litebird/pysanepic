@@ -250,7 +250,9 @@ of $A x = e_j$ ($\Pi e_j$), one PCG solve per shared amplitude
   or from a tabulated spectrum given as arrays rather than read from files;
 - zero padding (`pad_fill="zeros"`) besides SANEPIC's extrapolation, and
   margins inpainted with the conditional mean of the noise
-  (`pad_fill="inpaint"`);
+  (`pad_fill="inpaint"`), and global iterations that inpaint them from the
+  TOD minus the previous maps with fixed margin offsets
+  (`pad_iterations`, the C++ `-W`);
 - flagged samples (the C++ code reads the options `-G`, `-g` and `-M` but does
   not use them);
 - calibration on the dipole and template fitting;
