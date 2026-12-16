@@ -112,6 +112,11 @@ void forceLeakzero(double *PtNPmatStot, long nside, long *indpix, long ipixmin, 
 
 void forceEdgePixZero(double *PNdtot, long nsmpix, long ipixmin, long nfirstedge, bool polar, bool GalBP);
 
+void em_refill_margins(fftw_complex *fdatas0, double *map, long *datatopix, long *indpix, double *psip,
+		       long npix, long ns, long marge, long ndet, long nseg, long iseg_min,
+		       unsigned char *segon, long lnr, double *SpN_all, bool polar, double *polardet,
+		       double *polarang, int GalBP, double *relfGal);
+
 void zeros(double *data, long nn);
 
 void initarray(double *data, long nn, double val);
@@ -189,6 +194,7 @@ void usage(char *name)
   cerr << "-E <no corr>           Set this keyword to 0 if correlations are not included in the analysis" << endl;
   cerr << "-h <HWP on>            Set if Half Wave Plate. Default is 0" << endl;
   cerr << "-i <write interm. maps> Set to 0 if intermediate maps every 10 iteration are not written. Default is 1." << endl;
+  cerr << "-y <EM iterations>     With -q 2: after the first map, this number of global iterations, each one inpainting the margins from d - P m' with m' the previous map (data kept in memory), the margin pixels fixed to 0 and the PCG started from the previous map. The maps of iteration k are map_*_<tag>_<k+1>" << endl;
   cerr << "-T <stop criterion>    The PCG stops when the squared residual relative to the first one is below the specified value. Default is 1e-15" << endl;
   cerr << "-t <max iterations>    Maximum number of PCG iterations. Default is 2000" << endl;
   cerr << "-W <prior map>         With -q 2: the margins are the inpainting of d - P m', m' read from the maps given by this printf format (%s -> I, Q, U; full HEALPix RING maps of doubles, as written by SANEPIC), and the margin pixels are fixed to 0" << endl;
@@ -259,6 +265,7 @@ int main(int argc, char *argv[])
   long marge = 0;
   int padfill = 0;  // -q: 0 linear extrapolation, 1 zeros, 2 inpainting
   double StopCriterium = 1e-15; // -T: PCG stops when var_n/var00 < StopCriterium
+  long emIter = 0;              // -y: global (EM) iterations of the inpainting after the first map
   long maxIter = 2000;          // -t: at most maxIter PCG iterations
   string priorMap = "";         // -W: map m' of the previous global iteration (printf format, %s -> I, Q, U)
   bool priorMapOn = 0;
@@ -292,7 +299,7 @@ int main(int argc, char *argv[])
 
 
   // Parse command line options
-  while ( (retval = getopt(argc, argv, "F:Z:f:n:l:d:D:C:H:h:w:J:o:O:B:R:X:G:P:e:p:A:m:q:k:K:u:c:N:n:L:g:r:M:E:j:z:b:I:i:T:t:W:")) != -1) {
+  while ( (retval = getopt(argc, argv, "F:Z:f:n:l:d:D:C:H:h:w:J:o:O:B:R:X:G:P:e:p:A:m:q:k:K:u:c:N:n:L:g:r:M:E:j:z:b:I:i:T:t:W:y:")) != -1) {
     switch (retval) {
     case 'F':
       dirfile = optarg;
@@ -425,6 +432,9 @@ int main(int argc, char *argv[])
       priorMap = optarg;
       priorMapOn = 1;
       break;
+    case 'y':
+      emIter = atol(optarg);
+      break;
     default:
       cerr << "Option '" << (char)retval << "' not valid. Exiting.\n\n";
       usage(argv[0]);
@@ -439,6 +449,10 @@ int main(int argc, char *argv[])
 
   if (priorMapOn && padfill != 2){
       cerr << "-W (prior map) needs the inpainting of the margins (-q 2)" << endl;
+      exit(1);
+  }
+  if (emIter && (padfill != 2 || recalib || recalLeak || recalPolar)){
+      cerr << "-y (EM iterations) needs the inpainting of the margins (-q 2), without recalibration" << endl;
       exit(1);
   }
   // margin pixels fixed to 0: with zero padding (-q 1), or with the inpainting of d - P m' (-W)
@@ -1188,7 +1202,7 @@ if (marge){
 
   ////////////////////////////// STARTING ITERATIONS /////////////////////////////////////////
   int rloop = 1;
-  while (rloop && rloop < 500 && var0/var00 > StopCriterium){
+  while (rloop && rloop < 500 && (emIter || var0/var00 > StopCriterium)){
 
     if ((recalib || applycalib ) && (newrank != 0)){
         for (iseg=0;iseg<nseg;iseg++)
@@ -1930,7 +1944,7 @@ if (marge){
 	
         }
         delete [] S;
-        if ( !recalLeak && !recalPolar && !recalib)
+        if ( !recalLeak && !recalPolar && !recalib && !(emIter && rloop <= emIter))
 	        delete [] tmpinitmap;      
     }
     
@@ -2416,11 +2430,31 @@ if (marge){
     
     
     
+    //********************** EM iteration of the inpainting (-y) ************************//
+    //// m' = this map, sent to the workers; the margins of each segment are inpainted again
+    //// from d - P m' (data in memory, in fdatas0), the margin pixels are fixed to 0 from now
+    //// on (also in the map that starts the next PCG, as with -W -I)
+    if (emIter && rloop <= emIter){
+      if (newrank != 0)
+        tmpinitmap = new double[npixtot];
+      MPI_Bcast(tmpinitmap,npixtot,MPI_DOUBLE,0,MPI_COMM_WORLD);
+      long ncomp = 1 + (polar ? 2 : 0) + (GalBP ? 1 : 0);
+      for (long k=0;k<ncomp;k++)
+        for (ii=npix-enpixmarg;ii<npix;ii++)
+          tmpinitmap[ii+k*npix] = 0.0;
+      if (newrank != 0)
+        em_refill_margins(fdatas0, tmpinitmap, datatopix, indpix, psip, npix, ns, marge, ndet, nseg, iseg_min,
+                          segon, lnr, SpN_all, polar, polardet, polarang, GalBP, relfGal);
+      zeroEdge = 1;
+      if (rank == 0)
+        printf("EM iteration %d: margins inpainted from d - P m' (m' = map %d)\n", rloop, rloop);
+    }
+
     /// Compute Chi2 and vary LFER parameters
     
     rloop += 1;
     
-    if (!recalib && !recalLeak && !recalPolar)
+    if (!recalib && !recalLeak && !recalPolar && !(emIter && rloop <= emIter + 1))
       rloop = 0;
     
     
@@ -3426,6 +3460,57 @@ double MPI_compute_chi2(fftw_complex *fdatas0, fftw_complex *fodipole, fftw_comp
 // The margin pixels come after the seen HEALPix pixels in the compressed numbering:
 // global compressed index >= nfirstedge (= npix - enpixmarg). ii + ipixmin is the
 // global index of the local (submap) index ii.
+//// EM iteration of the inpainting (-y): the data of each segment and detector are read back
+//// from their FFT (fdatas0, margins included), the margins are inpainted from d - P m'
+//// (Eq. 12 with m' = map, in the compressed pixels) and the data FFT again; the segment
+//// itself is unchanged
+void em_refill_margins(fftw_complex *fdatas0, double *map, long *datatopix, long *indpix, double *psip,
+		       long npix, long ns, long marge, long ndet, long nseg, long iseg_min,
+		       unsigned char *segon, long lnr, double *SpN_all, bool polar, double *polardet,
+		       double *polarang, int GalBP, double *relfGal){
+  long nsmarg = ns + 2*marge, nf = nsmarg/2 + 1, ii;
+  double *data = fftw_alloc_real(nsmarg), *pm = new double[nsmarg];
+  fftw_complex *fdata = fftw_alloc_complex(nf);
+  fftw_plan bwd = fftw_plan_dft_c2r_1d(nsmarg, fdata, data, FFTW_ESTIMATE);
+  fftw_plan fwd = fftw_plan_dft_r2c_1d(nsmarg, data, fdata, FFTW_ESTIMATE);
+  for (long iseg=0;iseg<nseg;iseg++)
+    for (long idet=0;idet<ndet;idet++){
+      if (!segon[idet*lnr + iseg+iseg_min])
+        continue;
+      fftw_complex *fd = fdatas0 + idet*nf + iseg*ndet*nf;
+      for (ii=0;ii<nf;ii++){
+        fdata[ii][0] = fd[ii][0];
+        fdata[ii][1] = fd[ii][1];
+      }
+      fftw_execute(bwd);  // unnormalized
+      for (ii=0;ii<nsmarg;ii++)
+        data[ii] /= double(nsmarg);
+      long off = nsmarg*iseg + nsmarg*nseg*idet;
+      deproject(map, indpix, datatopix+off, psip+off, nsmarg, npix, pm, polar, polardet[idet], polarang[idet],
+                GalBP, relfGal[idet]);
+      for (ii=marge;ii<ns+marge;ii++)
+        pm[ii] = data[ii] - pm[ii];  // d - P m' in the segment
+      long iter = inpaint_margins(pm, ns, marge, SpN_all + idet*nsmarg + idet*ndet*nsmarg);
+      if (iter < 0)
+        printf("WARNING: inpainting of the margins not converged, det %ld, segment %ld\n", idet, iseg+iseg_min);
+      for (ii=0;ii<marge;ii++){
+        data[ii] = pm[ii];
+        data[ii+ns+marge] = pm[ii+ns+marge];
+      }
+      fftw_execute(fwd);
+      for (ii=0;ii<nf;ii++){
+        fd[ii][0] = fdata[ii][0];
+        fd[ii][1] = fdata[ii][1];
+      }
+    }
+  fftw_destroy_plan(bwd);
+  fftw_destroy_plan(fwd);
+  fftw_free(data);
+  fftw_free(fdata);
+  delete [] pm;
+}
+
+
 void forceEdgePixZero(double *PNdtot, long nsmpix, long ipixmin, long nfirstedge, bool polar, bool GalBP){
     for (long ii=0;ii<nsmpix;ii++)
         if (ii + ipixmin >= nfirstedge){

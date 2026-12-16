@@ -12,9 +12,14 @@
   (the sky signal inpainted as noise) and keeps its lower large-scale noise.
   `MapResult.pad_iterations` gives the PCG iterations of each solve. Not with
   calibration, sky_model, templates or subpixel_order.
-  The C++ SANEPIC has the same iterations with `-W <map prefix>` (with
-  `-q 2`; the loop calls it several times, with `-I` for the warm start),
-  and new options `-T` (PCG stop criterion, default 1e-15) and `-t` (maximum
+  The C++ SANEPIC has the same iterations with `-y <n>` (with `-q 2`), in
+  its outer loop (that of the recalibration): the data stay in memory (each
+  segment is read back from its FFT), the margins are inpainted again from
+  d - P m', the margin pixels fixed to 0 and the PCG started from the
+  previous map; the maps of iteration k are `map_*_<tag>_<k+1>`. On one year
+  of 4 detectors it gives the maps of separate runs to 1e-12 uK, with the
+  same chi2 at each PCG iteration. `-W <map prefix>` does one iteration from
+  maps on disk (with `-I` for the warm start). New options `-T` (PCG stop criterion, default 1e-15) and `-t` (maximum
   of PCG iterations, default 2000). Fixed in the C++: the margin offsets set
   to 0 (`-q 1`) were the wrong pixels when the sky is not fully covered.
   On one year of one LiteBIRD-like detector (4 Hz, nside 256, fknee 100 mHz,
