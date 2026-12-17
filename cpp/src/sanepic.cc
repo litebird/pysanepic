@@ -13,6 +13,7 @@
 //#include "nagg05.h"
 #include "mpi.h"
 #include "inpaint.h"
+#include <vector>
 #include <cstring>
 
 extern "C" {
@@ -115,7 +116,10 @@ void forceEdgePixZero(double *PNdtot, long nsmpix, long ipixmin, long nfirstedge
 void em_refill_margins(fftw_complex *fdatas0, double *map, long *datatopix, long *indpix, double *psip,
 		       long npix, long ns, long marge, long ndet, long nseg, long iseg_min,
 		       unsigned char *segon, long lnr, double *SpN_all, bool polar, double *polardet,
-		       double *polarang, int GalBP, double *relfGal);
+		       double *polarang, int GalBP, double *relfGal,
+		       const long *frFirst, const long *frStart, const long *frLen);
+
+void ReadFlags(unsigned char *flags, const char *filename, long imin, long imax);
 
 void zeros(double *data, long nn);
 
@@ -169,7 +173,7 @@ void usage(char *name)
   cerr << "-F <data dir>          source data directory" << endl;
   cerr << "-Z <pointing dir>      source pointing directory + prefixe" << endl;
   cerr << "-f <sample list file mane>  file including list of 1st and last samples" << endl;
-  cerr << "-G <flag ext>          flag field extension" << endl;
+  cerr << "-G <flag ext>          flags: read from <data dir>/flag_<bolo><flag ext>.bi (one byte per sample, nonzero = flagged). Each run of adjacent flagged samples points to its own extra pixel (intensity only) and is inpainted like the margins (Eq. 12); with margins (-m) it needs -q 2. With -y or -W the extra pixels are fixed to 0 after the first map, as the margin ones" << endl;
   cerr << "-H <filter freq>       filter frequency (multiple allowed)" << endl;
   cerr << "-k <noise prefixe>     noise power spectrum file prefixe " << endl;
   cerr << "-u Noise Nb samp       Number of samples of the noise power spectra" << endl;
@@ -195,6 +199,8 @@ void usage(char *name)
   cerr << "-h <HWP on>            Set if Half Wave Plate. Default is 0" << endl;
   cerr << "-i <write interm. maps> Set to 0 if intermediate maps every 10 iteration are not written. Default is 1." << endl;
   cerr << "-y <EM iterations>     With -q 2: after the first map, this number of global iterations, each one inpainting the margins from d - P m' with m' the previous map (data kept in memory), the margin pixels fixed to 0 and the PCG started from the previous map. The maps of iteration k are map_*_<tag>_<k+1>" << endl;
+  cerr << "-S <n>                 With -y: write the maps of every n-th global iteration only (and of the first and the last)" << endl;
+  cerr << "-Y <factor>            With -y: in each global iteration (after the first map), the PCG stops as soon as its criterion is this factor below its value at the start of the iteration (or at -T); the first global iteration whose criterion at iter = 0 reaches -T is the last one" << endl;
   cerr << "-T <stop criterion>    The PCG stops when the squared residual relative to the first one is below the specified value. Default is 1e-15" << endl;
   cerr << "-t <max iterations>    Maximum number of PCG iterations. Default is 2000" << endl;
   cerr << "-W <prior map>         With -q 2: the margins are the inpainting of d - P m', m' read from the maps given by this printf format (%s -> I, Q, U; full HEALPix RING maps of doubles, as written by SANEPIC), and the margin pixels are fixed to 0" << endl;
@@ -266,9 +272,13 @@ int main(int argc, char *argv[])
   int padfill = 0;  // -q: 0 linear extrapolation, 1 zeros, 2 inpainting
   double StopCriterium = 1e-15; // -T: PCG stops when var_n/var00 < StopCriterium
   long emIter = 0;              // -y: global (EM) iterations of the inpainting after the first map
+  double emReduce = 0.0;        // -Y: in the global iterations, the PCG stops when var_n < var0/emReduce
+  long emSave = 1;              // -S: with -y, the maps written every emSave global iterations (and the last)
+  double critIter0 = 1.0;       // -Y: criterion at iter = 0 of the current PCG
   long maxIter = 2000;          // -t: at most maxIter PCG iterations
   string priorMap = "";         // -W: map m' of the previous global iteration (printf format, %s -> I, Q, U)
   bool priorMapOn = 0;
+  bool flagOn = 0;               // -G: flags read, one extra pixel per run of flagged samples
   bool PNd_ready = 0;
   bool flgdupl = 0;
   bool NORMLIN = 0;
@@ -299,7 +309,7 @@ int main(int argc, char *argv[])
 
 
   // Parse command line options
-  while ( (retval = getopt(argc, argv, "F:Z:f:n:l:d:D:C:H:h:w:J:o:O:B:R:X:G:P:e:p:A:m:q:k:K:u:c:N:n:L:g:r:M:E:j:z:b:I:i:T:t:W:y:")) != -1) {
+  while ( (retval = getopt(argc, argv, "F:Z:f:n:l:d:D:C:H:h:w:J:o:O:B:R:X:G:P:e:p:A:m:q:k:K:u:c:N:n:L:g:r:M:E:j:z:b:I:i:T:t:W:y:Y:S:")) != -1) {
     switch (retval) {
     case 'F':
       dirfile = optarg;
@@ -357,6 +367,7 @@ int main(int argc, char *argv[])
       break;
     case 'G':
       fextension = optarg;
+      flagOn = 1;
       break;
     case 'P':
       pextension = optarg;
@@ -435,6 +446,12 @@ int main(int argc, char *argv[])
     case 'y':
       emIter = atol(optarg);
       break;
+    case 'Y':
+      emReduce = atof(optarg);
+      break;
+    case 'S':
+      emSave = atol(optarg);
+      break;
     default:
       cerr << "Option '" << (char)retval << "' not valid. Exiting.\n\n";
       usage(argv[0]);
@@ -447,12 +464,18 @@ int main(int argc, char *argv[])
   if (initMapOn == 0)
       initMap = initMap.c_str();
 
-  if (priorMapOn && padfill != 2){
-      cerr << "-W (prior map) needs the inpainting of the margins (-q 2)" << endl;
+  if (flagOn && marge && padfill != 2){
+      cerr << "-G (flags) with margins (-m) needs the inpainting of the margins (-q 2)" << endl;
       exit(1);
   }
-  if (emIter && (padfill != 2 || recalib || recalLeak || recalPolar)){
-      cerr << "-y (EM iterations) needs the inpainting of the margins (-q 2), without recalibration" << endl;
+  // inpainting: of the margins (-q 2) and/or of the runs of flagged samples (-G)
+  bool inpaintOn = (marge && padfill == 2) || flagOn;
+  if (priorMapOn && !inpaintOn){
+      cerr << "-W (prior map) needs the inpainting of the margins (-q 2) or flags (-G)" << endl;
+      exit(1);
+  }
+  if (emIter && (!inpaintOn || recalib || recalLeak || recalPolar)){
+      cerr << "-y (EM iterations) needs the inpainting of the margins (-q 2) or flags (-G), without recalibration" << endl;
       exit(1);
   }
   // margin pixels fixed to 0: with zero padding (-q 1), or with the inpainting of d - P m' (-W)
@@ -727,6 +750,10 @@ MPI_Barrier(MPI_COMM_WORLD);
 
   ///*********************************** Read input data ************************************//
   double *data, *orbdata, *ras, *decs, *psips;
+  // runs of flagged samples (-G) of this process: those of (local segment iseg, detector idet) are
+  // frStart[i], frLen[i] (sample in the segment, 0 .. ns-1; length), i = frFirst[iseg*ndet+idet] .. frFirst[iseg*ndet+idet+1]-1
+  vector<long> frStart, frLen, frFirst(newrank != 0 ? ndet*nseg+1 : 1, 0);
+  unsigned char *flagbuf = (flagOn && newrank != 0) ? new unsigned char[ns] : NULL;
   double ra_rad, dec_rad;
 
 
@@ -760,6 +787,19 @@ MPI_Barrier(MPI_COMM_WORLD);
 
             for (idet=0;idet<ndet;idet++){
 	            bolo = bolonames[idet];
+	            frFirst[(iseg-iseg_min)*ndet+idet] = frStart.size();
+	            if (flagOn && segon[idet*lnr + iseg]){
+	                sprintf(namefilering,"%s/flag_%s%s.bi",dirfile.c_str(),bolo.c_str(),fextension.c_str());
+	                ReadFlags(flagbuf, namefilering, isampmin[iseg], isampmax[iseg]);
+	                for (ii=0;ii<ns;ii++)
+	                    if (flagbuf[ii] && (ii == 0 || !flagbuf[ii-1])){
+	                        long jj = ii;
+	                        while (jj < ns && flagbuf[jj]) jj++;
+	                        frStart.push_back(ii);
+	                        frLen.push_back(jj-ii);
+	                    }
+	            }
+	            long ifr0 = frFirst[(iseg-iseg_min)*ndet+idet], nfr = frStart.size() - ifr0;
 	            if (segon[idet*lnr + iseg]){
 	                /* read orbital dipole data */
 	                if (recalib || odip){
@@ -842,8 +882,8 @@ MPI_Barrier(MPI_COMM_WORLD);
 //////////////////////////
 /// Generate data here
 //////////////////////////
-if (marge){ 
-  if (padfill == 2){
+if (marge || nfr){
+  if ((marge && padfill == 2) || nfr){
           // with -W: inpaint d - P m' (Eq. 12 with m'), the margins get only the noise estimate
           double *dinp = data, *resid = NULL;
           if (priorMapOn){
@@ -862,14 +902,23 @@ if (marge){
               }
               dinp = resid;
           }
-          long iter = inpaint_margins(dinp, ns, marge, SpN_all + idet*nsmarg + idet*ndet*nsmarg);
+          // the gaps: the margins (one run on the circle) and the runs of flagged samples
+          vector<long> gs, gl;
+          if (marge){
+              gs.push_back(ns+marge);
+              gl.push_back(2*marge);
+          }
+          for (long ifr=ifr0;ifr<ifr0+nfr;ifr++){
+              gs.push_back(marge+frStart[ifr]);
+              gl.push_back(frLen[ifr]);
+          }
+          long iter = inpaint_gaps(dinp, nsmarg, gs.data(), gl.data(), gs.size(), SpN_all + idet*nsmarg + idet*ndet*nsmarg);
           if (iter < 0)
-              printf("WARNING: inpainting of the margins not converged, det %s, segment %ld\n", bolo.c_str(), iseg);
+              printf("WARNING: inpainting of the margins/flags not converged, det %s, segment %ld\n", bolo.c_str(), iseg);
           if (resid){
-              for (ii=0;ii<marge;ii++){
-                  data[ii] = resid[ii];
-                  data[ii+ns+marge] = resid[ii+ns+marge];
-              }
+              for (size_t ig=0;ig<gs.size();ig++)
+                  for (long j=0;j<gl[ig];j++)
+                      data[(gs[ig]+j) % nsmarg] = resid[(gs[ig]+j) % nsmarg];
               delete [] resid;
           }
   } else if (padfill == 0){
@@ -949,12 +998,14 @@ if (marge){
             delete(ras);
             delete(decs);
             delete[] psips;
+            frFirst[(iseg-iseg_min+1)*ndet] = frStart.size();
             printf("DATA READ det %s, fraction %d/%ld\n",namefilering,newrank,(size-nsubm)/nsubm);
         }
   }
 
 
   //long vmem,phymem;
+  if (flagbuf) delete [] flagbuf;
 
   MPI_Barrier(MPI_COMM_WORLD);
   if (rank == 0)
@@ -968,8 +1019,30 @@ if (marge){
         bmarg=1;
   long enpixmarg = bmarg*2*ndet*nsegtot;
 
+  // one extra pixel per run of flagged samples, after the margin ones: run i of (segment iseg,
+  // detector idet) is the HEALPix index 12 nside^2 + enpixmarg + flagoff[idet + iseg*ndet] + i
+  long *flagoff = new long[ndet*nsegtot+1];
+  {
+      long *nruns = new long[ndet*nsegtot];
+      for (ii=0;ii<ndet*nsegtot;ii++)
+          nruns[ii] = 0;
+      if (newrank != 0)
+          for (iseg=0;iseg<nseg;iseg++)
+              for (idet=0;idet<ndet;idet++)
+                  nruns[idet + (iseg+iseg_min)*ndet] = frFirst[iseg*ndet+idet+1] - frFirst[iseg*ndet+idet];
+      MPI_Allreduce(MPI_IN_PLACE, nruns, ndet*nsegtot, MPI_LONG, MPI_SUM, newcomm);
+      flagoff[0] = 0;
+      for (ii=0;ii<ndet*nsegtot;ii++)
+          flagoff[ii+1] = flagoff[ii] + nruns[ii];
+      delete [] nruns;
+  }
+  long enpixflag = flagoff[ndet*nsegtot];
+  long enpixvirt = enpixmarg + enpixflag;  // all the extra pixels
+  if (rank == 0 && flagOn)
+      printf("TOTAL NUMBER OF RUNS OF FLAGGED SAMPLES (EXTRA PIXELS): %ld\n", enpixflag);
+
   long nhealpix = 12*nside*nside;
-  long nhealpix_pmarg = 12*nside*nside + enpixmarg;
+  long nhealpix_pmarg = 12*nside*nside + enpixvirt;
 
 
 
@@ -1019,6 +1092,14 @@ if (marge){
 					                datatopix[ii+nsmarg*iseg+nsmarg*nseg*idet]=idet+(iseg+iseg_min)*ndet + 12*nside*nside;
 				              for (ii=ns+marge;ii<ns+2*marge;ii++)
                           datatopix[ii+nsmarg*iseg+nsmarg*nseg*idet]=idet+(iseg+iseg_min)*ndet+ndet*nsegtot + 12*nside*nside;
+			            }
+			            // flagged samples: the extra pixel of their run instead of the sky pixel
+			            for (long ifr=frFirst[iseg*ndet+idet];ifr<frFirst[iseg*ndet+idet+1];ifr++){
+			                long ivirt = 12*nside*nside + enpixmarg + flagoff[idet + (iseg+iseg_min)*ndet] + ifr - frFirst[iseg*ndet+idet];
+			                for (ii=marge+frStart[ifr];ii<marge+frStart[ifr]+frLen[ifr];ii++){
+			                    pixon[datatopix[ii+nsmarg*iseg+nsmarg*nseg*idet]] -= 1;
+			                    datatopix[ii+nsmarg*iseg+nsmarg*nseg*idet] = ivirt;
+			                }
 			            }
 
 		          }
@@ -1075,6 +1156,12 @@ if (marge){
         }
   }
   npix = ll;
+  // compressed index of the first extra pixel (margins, then runs of flagged samples: the last
+  // ones): they are intensity only, their Q/U are removed with the degeneracies (as pysanepic)
+  long nfirstvirt = 0;
+  for (ii=0;ii<12*nside*nside;ii++)
+        if (pixon[ii] != 0)
+            nfirstvirt++;
 
 
   printf("npix = %ld, rank = %d \n",npix,rank);
@@ -1274,7 +1361,7 @@ if (marge){
 
     //// force here the extra pixels to be 0 in case of zero padding (-q 1)
     if (zeroEdge)
-        forceEdgePixZero(PNdtot, nsmpix, ipixmin, npix - enpixmarg, polar, GalBP);
+        forceEdgePixZero(PNdtot, nsmpix, ipixmin, npix - enpixvirt, polar, GalBP);
 
 
     //////////////////////////// force leakage to be 0 at high galactic latitude
@@ -1383,7 +1470,7 @@ if (marge){
             if (zeroEdge){
                 long ncomp = 1 + (polar ? 2 : 0) + (GalBP ? 1 : 0);
                 for (long k=0;k<ncomp;k++)
-                    for (ii=npix-enpixmarg;ii<npix;ii++)
+                    for (ii=npix-enpixvirt;ii<npix;ii++)
                         tmpinitmap[ii+k*npix] = 0.0;
             }
         }
@@ -1406,7 +1493,7 @@ if (marge){
 
     //// force here the extra pixels to be 0 in case of zero padding (-q 1)
     if (zeroEdge)
-        forceEdgePixZero(S, nsmpix, ipixmin, npix - enpixmarg, polar, GalBP);
+        forceEdgePixZero(S, nsmpix, ipixmin, npix - enpixvirt, polar, GalBP);
 
 
 
@@ -1483,7 +1570,7 @@ if (marge){
     if (newrank == 0)
         for (ii=0;ii<nsmpixtot;ii++)
             if (ii >= nsmpix) {
-	            if (polar && (ii < 3*nsmpix) && (hitstot[(ii % nsmpix) + nsmpix] < 4)){
+	            if ((polar && (ii < 3*nsmpix) && (hitstot[(ii % nsmpix) + nsmpix] < 4)) || ((ii % nsmpix) + ipixmin >= nfirstvirt)){
 	                PtNPmatStot[ii] = 0.0;
 	                S[ii] = 0.0;
 	                PNdtot[ii] = 0.0;
@@ -1498,7 +1585,7 @@ if (marge){
 
     //// force here the extra pixels to be 0 in case of zero padding (-q 1)
     if (zeroEdge)
-        forceEdgePixZero(PtNPmatStot, nsmpix, ipixmin, npix - enpixmarg, polar, GalBP);
+        forceEdgePixZero(PtNPmatStot, nsmpix, ipixmin, npix - enpixvirt, polar, GalBP);
 
 
     //////////////////////////// force leakage to be 0 at high galactic latitude
@@ -1587,7 +1674,8 @@ if (marge){
 
     ////////////////////////////////start loop /////////////////////////////////////////////////
     iter = 0;
-    while((iter < maxIter && var_n/var00 > StopCriterium) || iter == 0){
+    while((iter < maxIter && var_n/var00 > StopCriterium
+           && !(emReduce > 0 && rloop > 1 && var_n < var0/emReduce)) || iter == 0){
 
         zeros(tmpmap,nsmpixtot);
 
@@ -1625,13 +1713,13 @@ if (marge){
 	        // remove degeneracies by forcing to 0 the Q and U components for which the nb of obs is < 4
 	        for (ii=0;ii<nsmpixtot;ii++)
 	            if (ii >= nsmpix)
-	                if (polar && (ii < 3*nsmpix) && (hitstot[(ii % nsmpix) + nsmpix] < 4))
+	                if ((polar && (ii < 3*nsmpix) && (hitstot[(ii % nsmpix) + nsmpix] < 4)) || ((ii % nsmpix) + ipixmin >= nfirstvirt))
 	                    qtot[ii] = 0.0;
 
 
           //// force here the extra pixels to be 0 in case of zero padding (-q 1)
           if (zeroEdge)
-              forceEdgePixZero(qtot, nsmpix, ipixmin, npix - enpixmarg, polar, GalBP);
+              forceEdgePixZero(qtot, nsmpix, ipixmin, npix - enpixvirt, polar, GalBP);
 
 	        //////////////////////////// force leakage to be 0 at high galactic latitude
 	        if (recalib && GalBP)
@@ -1716,7 +1804,7 @@ if (marge){
 	            // remove degeneracies
 	            for (ii=0;ii<nsmpixtot;ii++)
 	                if (ii >= nsmpix)
-	                    if (polar && (ii < 3*nsmpix) && (hitstot[(ii % nsmpix) + nsmpix] < 4))
+	                    if ((polar && (ii < 3*nsmpix) && (hitstot[(ii % nsmpix) + nsmpix] < 4)) || ((ii % nsmpix) + ipixmin >= nfirstvirt))
                             PtNPmatStot[ii] = 0.0;
 	            for (ii=0;ii<nsmpixtot;ii++)
 	                PtNPmatStot[ii] = PNdtot[ii] - PtNPmatStot[ii];
@@ -1725,7 +1813,7 @@ if (marge){
 
           //// force here the extra pixels to be 0 in case of zero padding (-q 1)
           if (zeroEdge && newrank == 0)
-              forceEdgePixZero(PtNPmatStot, nsmpix, ipixmin, npix - enpixmarg, polar, GalBP);
+              forceEdgePixZero(PtNPmatStot, nsmpix, ipixmin, npix - enpixvirt, polar, GalBP);
 
 
           //////////////////////////// force leakage to be 0 at high galactic latitude
@@ -1888,6 +1976,8 @@ if (marge){
       
         MPI_Barrier(MPI_COMM_WORLD);
         MPI_Bcast(&var_n,1,MPI_DOUBLE,0,newcomm);
+        if (iter == 0)
+            critIter0 = var_n/var00;   // -Y: the criterion printed at iter = 0
       
         if (newrank != 0)
             d = new double[nsmpixtot];
@@ -1895,6 +1985,14 @@ if (marge){
       
         iter++;
     }//////////////// Map Iteration loop
+
+    //// -Y: once the criterion at iter = 0 of a global iteration reaches the stop criterion of
+    //// the first map (-T, same normalization var00), the previous map is the solution: last one
+    if (emReduce > 0 && rloop > 1 && rloop <= emIter && critIter0 <= StopCriterium){
+      if (rank == 0)
+        printf("EM: criterion %g reached at iter = 0 of global iteration %d: last one\n", StopCriterium, rloop-1);
+      emIter = rloop - 1;
+    }
     
     if (newrank == 0)
         printf("\n");
@@ -1918,7 +2016,9 @@ if (marge){
 	            tmpinitmap[ii] = S[ii];
         }
       
-        if (rank == 0){
+        // -S: with -y, the maps of global iteration rloop-1 only if it is a multiple of emSave or the last
+        // (with -Y the last is known here: emIter was set at the end of the PCG above)
+        if (rank == 0 && (emIter == 0 || emSave <= 1 || (rloop-1) % emSave == 0 || rloop-1 >= emIter)){
             //// Write map globaly
             sprintf(mapoutstr, "%s_A_%s_%d", outdir.c_str(),termin_out.c_str(),rloop);
             NbWrite= WriteMAP(tmpinitmap, mapoutstr, 8, npixtot);
@@ -2440,11 +2540,12 @@ if (marge){
       MPI_Bcast(tmpinitmap,npixtot,MPI_DOUBLE,0,MPI_COMM_WORLD);
       long ncomp = 1 + (polar ? 2 : 0) + (GalBP ? 1 : 0);
       for (long k=0;k<ncomp;k++)
-        for (ii=npix-enpixmarg;ii<npix;ii++)
+        for (ii=npix-enpixvirt;ii<npix;ii++)
           tmpinitmap[ii+k*npix] = 0.0;
       if (newrank != 0)
         em_refill_margins(fdatas0, tmpinitmap, datatopix, indpix, psip, npix, ns, marge, ndet, nseg, iseg_min,
-                          segon, lnr, SpN_all, polar, polardet, polarang, GalBP, relfGal);
+                          segon, lnr, SpN_all, polar, polardet, polarang, GalBP, relfGal,
+                          frFirst.data(), frStart.data(), frLen.data());
       zeroEdge = 1;
       if (rank == 0)
         printf("EM iteration %d: margins inpainted from d - P m' (m' = map %d)\n", rloop, rloop);
@@ -3458,7 +3559,7 @@ double MPI_compute_chi2(fftw_complex *fdatas0, fftw_complex *fodipole, fftw_comp
 
 
 // The margin pixels come after the seen HEALPix pixels in the compressed numbering:
-// global compressed index >= nfirstedge (= npix - enpixmarg). ii + ipixmin is the
+// global compressed index >= nfirstedge (= npix - enpixvirt). ii + ipixmin is the
 // global index of the local (submap) index ii.
 //// EM iteration of the inpainting (-y): the data of each segment and detector are read back
 //// from their FFT (fdatas0, margins included), the margins are inpainted from d - P m'
@@ -3467,7 +3568,8 @@ double MPI_compute_chi2(fftw_complex *fdatas0, fftw_complex *fodipole, fftw_comp
 void em_refill_margins(fftw_complex *fdatas0, double *map, long *datatopix, long *indpix, double *psip,
 		       long npix, long ns, long marge, long ndet, long nseg, long iseg_min,
 		       unsigned char *segon, long lnr, double *SpN_all, bool polar, double *polardet,
-		       double *polarang, int GalBP, double *relfGal){
+		       double *polarang, int GalBP, double *relfGal,
+		       const long *frFirst, const long *frStart, const long *frLen){
   long nsmarg = ns + 2*marge, nf = nsmarg/2 + 1, ii;
   double *data = fftw_alloc_real(nsmarg), *pm = new double[nsmarg];
   fftw_complex *fdata = fftw_alloc_complex(nf);
@@ -3490,13 +3592,22 @@ void em_refill_margins(fftw_complex *fdatas0, double *map, long *datatopix, long
                 GalBP, relfGal[idet]);
       for (ii=marge;ii<ns+marge;ii++)
         pm[ii] = data[ii] - pm[ii];  // d - P m' in the segment
-      long iter = inpaint_margins(pm, ns, marge, SpN_all + idet*nsmarg + idet*ndet*nsmarg);
-      if (iter < 0)
-        printf("WARNING: inpainting of the margins not converged, det %ld, segment %ld\n", idet, iseg+iseg_min);
-      for (ii=0;ii<marge;ii++){
-        data[ii] = pm[ii];
-        data[ii+ns+marge] = pm[ii+ns+marge];
+      // the gaps: the margins (one run on the circle) and the runs of flagged samples
+      vector<long> gs, gl;
+      if (marge){
+        gs.push_back(ns+marge);
+        gl.push_back(2*marge);
       }
+      for (long ifr=frFirst[iseg*ndet+idet];ifr<frFirst[iseg*ndet+idet+1];ifr++){
+        gs.push_back(marge+frStart[ifr]);
+        gl.push_back(frLen[ifr]);
+      }
+      long iter = inpaint_gaps(pm, nsmarg, gs.data(), gl.data(), gs.size(), SpN_all + idet*nsmarg + idet*ndet*nsmarg);
+      if (iter < 0)
+        printf("WARNING: inpainting of the margins/flags not converged, det %ld, segment %ld\n", idet, iseg+iseg_min);
+      for (size_t ig=0;ig<gs.size();ig++)
+        for (long j=0;j<gl[ig];j++)
+          data[(gs[ig]+j) % nsmarg] = pm[(gs[ig]+j) % nsmarg];
       fftw_execute(fwd);
       for (ii=0;ii<nf;ii++){
         fd[ii][0] = fdata[ii][0];
@@ -3510,6 +3621,21 @@ void em_refill_margins(fftw_complex *fdatas0, double *map, long *datatopix, long
   delete [] pm;
 }
 
+
+// flags of the samples imin .. imax: one byte per sample, nonzero = flagged
+void ReadFlags(unsigned char *flags, const char *filename, long imin, long imax){
+  FILE *fp = fopen(filename, "rb");
+  if (fp == NULL){
+    printf("Cannot open the flag file %s\n", filename);
+    exit(1);
+  }
+  long nn = imax - imin + 1;
+  if (fseek(fp, imin, SEEK_SET) != 0 || (long)fread(flags, 1, nn, fp) != nn){
+    printf("Cannot read the samples %ld to %ld of the flag file %s\n", imin, imax, filename);
+    exit(1);
+  }
+  fclose(fp);
+}
 
 void forceEdgePixZero(double *PNdtot, long nsmpix, long ipixmin, long nfirstedge, bool polar, bool GalBP){
     for (long ii=0;ii<nsmpix;ii++)

@@ -1317,7 +1317,8 @@ class GLS:
         overwrite_pix). pix = EXCLUDED (the int32 minimum) marks samples
         without unknowns whose TOD is used (zero rows of P, e.g. padding with
         fixed offsets). Other pix < 0 mark
-        flagged samples: by default their TOD is not used (taken as 0).
+        flagged samples: by default their TOD is not used (taken as 0; see
+        use_flagged_tod).
         Samples of a chunk with the same negative value share an
         intensity unknown, local to this rank and discarded: one value per
         sample is the exact GLS without them (marginalization), one per
@@ -1512,6 +1513,10 @@ class GLS:
         (GLSParameters.flag_method=GapFill(...)).
     flag_sampling_rate_hz : scalar or one value per chunk
         Required with flag_method="act" to convert gap lengths to seconds.
+    use_flagged_tod : with flag_method="marginalize", keep the TOD of the
+        samples with flag unknowns instead of taking it as 0 (it must then
+        be finite): with one unknown per run, an offset fitted to the given
+        TOD, e.g. inpainted (make_maps' flag_method "inpaint", SANEPIC -G).
     act_ncoeff : None, positive int, or callable
         Override ACT's coefficient count: None keeps the paper's rule, an
         integer fixes the count per gap (1: offsets), a callable takes the
@@ -1524,7 +1529,7 @@ class GLS:
     """
 
     @abort_on_error
-    def __init__(self, pix, psi, weights, pol_efficiency=None, min_pol_hits=4, min_pol_rcond=1e-2, preconditioner="block", comm=None, nthreads=None, angle_dtype=np.float32, pol_angles=None, overwrite_pix=False, fft_lengths=None, fft_dtype=np.float64, common_modes=None, coarse=None, templates=None, shared_templates=None, shared_groups=None, template_dtype=np.float32, flag_method="marginalize", flag_sampling_rate_hz=None, act_ncoeff=None, prior=None, shared_prior=None, offsets=None, min_grad_hits=8, min_grad_rcond=1e-2, subpixel_order=None, min_hess_hits=20, min_hess_rcond=1e-2, full_maps="rank", flag_preconditioner="sine"):
+    def __init__(self, pix, psi, weights, pol_efficiency=None, min_pol_hits=4, min_pol_rcond=1e-2, preconditioner="block", comm=None, nthreads=None, angle_dtype=np.float32, pol_angles=None, overwrite_pix=False, fft_lengths=None, fft_dtype=np.float64, common_modes=None, coarse=None, templates=None, shared_templates=None, shared_groups=None, template_dtype=np.float32, flag_method="marginalize", flag_sampling_rate_hz=None, act_ncoeff=None, use_flagged_tod=False, prior=None, shared_prior=None, offsets=None, min_grad_hits=8, min_grad_rcond=1e-2, subpixel_order=None, min_hess_hits=20, min_hess_rcond=1e-2, full_maps="rank", flag_preconditioner="sine"):
         self.comm = comm
         if flag_preconditioner not in ("diagonal", "sine"):
             raise ValueError(f"GLS.flag_preconditioner must be 'sine' or 'diagonal', not {flag_preconditioner!r}")
@@ -1536,6 +1541,9 @@ class GLS:
         if flag_method not in ("marginalize", "act", "fill"):
             raise ValueError("GLS.flag_method must be 'marginalize', 'act' or 'fill' (offsets use repeated negative pixel labels)")
         self._filled_flags = flag_method == "fill"
+        if use_flagged_tod and flag_method != "marginalize":
+            raise ValueError("GLS.use_flagged_tod needs flag_method='marginalize'")
+        self._use_flagged_tod = bool(use_flagged_tod)
         self.nthreads = resolve_nthreads(nthreads)
         self.ip = []
         for p in _chunks(pix):
@@ -2438,7 +2446,7 @@ class GLS:
             t = np.asarray(tod[k], dtype=float)
             if self._filled_flags and not np.all(np.isfinite(t[(ip < 0) & (ip != EXCLUDED)])):
                 raise ValueError("flag_method='fill' needs finite gap-filled TOD at flagged samples; make_maps fills it (GapFill)")
-            if self.nflag:  # the TOD of flagged samples is not used (it may be NaN)
+            if self.nflag and not self._use_flagged_tod:  # the TOD of flagged samples is not used (it may be NaN)
                 t = np.where(((ip < 0) & (ip != EXCLUDED)) | (ip >= self.nobs), 0.0, t)
             return t
         t = np.empty(ip.size) if slot is None else slot["t"][: ip.size]
@@ -2571,10 +2579,16 @@ class GLS:
         return self._apply(tod=_chunks(tod)).reshape(self.ncomp, self.nloc)
 
     @abort_on_error
-    def solve(self, tod, x0=None, tol=1e-15, maxiter=2000, recompute_every=10, verbose=False, flags0=None):
+    def solve(self, tod, x0=None, tol=1e-15, maxiter=2000, recompute_every=10, verbose=False, flags0=None, reduce=0.0, bb=None):
         """Run PCG on `tod` (same chunk layout as `pix`).
 
-        Stops when norm(r)^2 / norm(b)^2 < tol (same criterion as SANEPIC).
+        Stops when norm(r)^2 / norm(b)^2 < tol (same criterion as SANEPIC),
+        or, with reduce > 0, as soon as norm(r)^2 is `reduce` times below its
+        value at the start (SANEPIC -Y; "converged" stays norm(r)^2 /
+        norm(b)^2 <= tol). bb: the norm(b)^2 the residuals are divided by,
+        instead of that of this b (the global iterations of make_maps use
+        that of their first solve, as SANEPIC its var00); info["bb"] is the
+        one used.
         x0: optional starting map (ncomp, nobs). Returns (map (ncomp, nobs) on
         every rank, info dict) with "iterations", "converged", "residuals"
         (norm(r)^2 / norm(b)^2 at each iteration) and "amplitudes" (the
@@ -2624,11 +2638,11 @@ class GLS:
         warm = flags0 is not None and self.nflag > 0  # local: _pcg makes start collective
         if warm:
             x[self._nsky : self._nsky + self.nflag] = flags0
-        x, it, history = self._pcg(b, x, x0 is not None or warm, tol, maxiter, recompute_every, verbose)
+        x, it, history, bb = self._pcg(b, x, x0 is not None or warm, tol, maxiter, recompute_every, verbose, reduce, bb)
         x[a0:] += mean
         a0 = self._nsky + self.nflag
         shared = x[len(x) - self._nsh_loc :].copy() if self._root else None
-        info = {"iterations": it, "converged": history[-1] <= tol, "residuals": np.array(history),
+        info = {"iterations": it, "converged": history[-1] <= tol, "residuals": np.array(history), "bb": bb,
                 "amplitudes": x[a0 : a0 + self.namp].copy(),
                 "flags": x[self._nsky : a0].copy(),
                 "shared_amplitudes": shared if self.comm is None else self.comm.bcast(shared)}
@@ -2656,7 +2670,7 @@ class GLS:
             if self._root:
                 b[n - self.nshared + j] = 1.0
                 self._project_shared(b[n - self.nshared :])
-            x, _, history = self._pcg(b, np.zeros(n), False, tol, maxiter, recompute_every, verbose)
+            x, _, history, _ = self._pcg(b, np.zeros(n), False, tol, maxiter, recompute_every, verbose)
             if history[-1] > tol:
                 failed.append(j)
             if self._root:
@@ -2674,27 +2688,32 @@ class GLS:
         self._slots = []
         self._maps = None
 
-    def _pcg(self, b, x, start, tol, maxiter, recompute_every, verbose):
+    def _pcg(self, b, x, start, tol, maxiter, recompute_every, verbose, reduce=0.0, bb=None):
         """PCG on A x = b from x (`start`: x is not 0); returns (x, iterations,
-        norm(r)^2 / norm(b)^2 at each iteration). `start` and `verbose` decide
+        norm(r)^2 / bb at each iteration, bb), bb being norm(b)^2 if not
+        given; with reduce > 0, it also
+        stops when norm(r)^2 is `reduce` times below its start. `start` and `verbose` decide
         collective steps (the first product, the block shares): taken from
         all ranks (any start, the verbose of rank 0)."""
         if self.comm is not None:
             start = self.comm.allreduce(int(bool(start))) > 0
             verbose = self.comm.bcast(verbose)
         with numba_threads(self.nthreads):
-            return self._pcg_loop(b, x, start, tol, maxiter, recompute_every, verbose)
+            return self._pcg_loop(b, x, start, tol, maxiter, recompute_every, verbose, reduce, bb)
 
-    def _pcg_loop(self, b, x, start, tol, maxiter, recompute_every, verbose):
-        bb = self._dot(b, b)
-        if bb == 0:  # b = 0: the solution is x = 0
+    def _pcg_loop(self, b, x, start, tol, maxiter, recompute_every, verbose, reduce=0.0, bb=None):
+        own = self._dot(b, b)
+        if own == 0:  # b = 0: the solution is x = 0
             x[:] = 0.0
-            return x, 0, [0.0]
+            return x, 0, [0.0], (own if bb is None else bb)
+        if bb is None:
+            bb = own
         r = b - self._apply(x, exact=True) if start else b.copy()  # A 0 = 0: no product
         z = self._precond_flat(r)
         d = z.copy()
         delta = self._dot(r, z)
         history = [self._dot(r, r) / bb]
+        stop = max(tol, history[0] / reduce) if reduce > 0 else tol
         true_residual = True  # r was computed as b - A x in float64
         talk = verbose and (self.comm is None or self.comm.rank == 0)
         alphas, betas = [], []  # diagnostics (verbose): Lanczos estimates of the eigenvalues of M^-1 A
@@ -2705,7 +2724,7 @@ class GLS:
 
         it = 0
         t = time.perf_counter()
-        while it < maxiter and history[-1] > tol:
+        while it < maxiter and history[-1] > stop:
             q = self._apply(d)
             alpha = delta / self._dot(d, q)
             alphas.append(alpha)
@@ -2722,7 +2741,7 @@ class GLS:
             delta = delta_new
             history.append(self._dot(r, r) / bb)
             it += 1
-            if self._single and history[-1] <= tol and not true_residual:
+            if self._single and history[-1] <= stop and not true_residual:
                 # converged in single precision: check the true residual, and
                 # restart from it if it is not below tol
                 r = b - self._apply(x, exact=True)
@@ -2741,7 +2760,7 @@ class GLS:
                     t = now
         if talk:
             print(f"PCG eigenvalues of M^-1 A (Lanczos, since the last restart): {_ritz_summary(alphas, betas)}", flush=True)
-        return x, it, history
+        return x, it, history, bb
 
     def _block_shares(self, r, z):
         """Diagnostics: the shares of r^T M^-1 r (z = M^-1 r; the same units

@@ -63,6 +63,46 @@ def test_make_maps_mpi_padding():
         assert np.abs(res.maps[seen] - ref.maps[seen]).max() < 1e-8 * np.abs(ref.maps[seen]).max()
 
 
+def test_flag_inpaint_iterations_mpi():
+    """flag_method "inpaint" with inpainted margins and global iterations
+    (pad_iterations, then pad_reduce), halves of each detector on different
+    ranks (each half two whole chunks): the serial result, the same PCG
+    iterations at every global iteration to 2 % (the sums in another order;
+    with pad_reduce, the global iterations may stop one apart), on every rank."""
+    import healpy as hp
+
+    from pysanepic import GLSParameters, make_maps
+    from builders import four_detectors
+    from test_mapmaker import _flagged
+
+    comm = MPI.COMM_WORLD
+    nside, n, fs = 16, 48_000, 10.0
+    rng = np.random.default_rng(0)
+    sky = random_sky(rng, nside)
+    data = _flagged(four_detectors(n, fs, rng, sky, nside)[:3], rng)
+    halves = [dataclasses.replace(d, tod=d.tod[sl], flags=d.flags[sl], pointing=dataclasses.replace(
+        d.pointing, theta=d.pointing.theta[sl], phi=d.pointing.phi[sl], psi=d.pointing.psi[sl]))
+        for d in data for sl in (slice(0, n // 2), slice(n // 2, n))]
+    common = dict(chunk_s=1200.0, pad_s=300.0, pad_fill="inpaint", flag_method="inpaint")  # default min_pol_rcond: well-conditioned Q/U
+    for extra, exact in ((dict(pad_iterations=3, tol=1e-15), True), (dict(pad_iterations=30, pad_reduce=30.0, tol=1e-9), False)):
+        kw = dict(coordinates="E", params=GLSParameters(**common, **extra))
+        res = make_maps(halves[comm.rank :: comm.size], nside, comm=comm, **kw)
+        ref = make_maps(halves, nside, **kw)  # on every rank: the serial result
+        assert np.array_equal(res.hit_map, ref.hit_map)
+        if exact:
+            assert len(res.pad_iterations) == len(ref.pad_iterations)
+            assert all(abs(a - b) <= max(2, 0.02 * b) for a, b in zip(res.pad_iterations, ref.pad_iterations)), (res.pad_iterations, ref.pad_iterations)
+        else:  # stopped by tol (collective decision), on every rank
+            assert len(res.pad_iterations) < 31 and res.converged, res.pad_iterations
+            assert abs(len(res.pad_iterations) - len(ref.pad_iterations)) <= 1, (res.pad_iterations, ref.pad_iterations)
+        seen = ref.maps != hp.UNSEEN
+        assert np.array_equal(res.maps != hp.UNSEEN, seen)
+        diff = np.abs(res.maps[seen] - ref.maps[seen]).max() / np.abs(ref.maps[seen]).max()
+        assert diff < (1e-6 if exact else 1e-4), diff
+        if comm.rank == 0:
+            print(f"flag inpaint MPI {comm.size} ranks: PCG {res.pad_iterations} (serial {ref.pad_iterations}), max rel diff {diff:.1e}")
+
+
 def test_make_maps_mpi_subpixel_sky_model():
     """make_maps with the Hessian (the pixel means written once per node) and a
     sky model (its binned map added back): the serial result; with several
@@ -551,6 +591,7 @@ def test_node_shared_map():
 if __name__ == "__main__":
     test_mpi_matches_serial()
     test_make_maps_mpi_padding()
+    test_flag_inpaint_iterations_mpi()
     test_make_maps_mpi_subpixel_sky_model()
     test_more_ranks_than_pixels()
     test_mpi_count_check()

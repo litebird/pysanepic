@@ -252,9 +252,10 @@ of $A x = e_j$ ($\Pi e_j$), one PCG solve per shared amplitude
   margins inpainted with the conditional mean of the noise
   (`pad_fill="inpaint"`), and global iterations that inpaint them from the
   TOD minus the previous maps with fixed margin offsets
-  (`pad_iterations`, the C++ `-y`);
-- flagged samples (the C++ code reads the options `-G`, `-g` and `-M` but does
-  not use them);
+  (`pad_iterations`, the C++ `-y`, with `pad_reduce`, the C++ `-Y`);
+- flagged samples (the C++ code reads the options `-g` and `-M` but does
+  not use them; it has `-G` for the runs of flagged samples inpainted as the
+  margins, `flag_method="inpaint"`);
 - calibration on the dipole and template fitting;
 - MPI without a master process: each process handles its own data, and the
   PCG state is distributed over the processes by pixel (see
