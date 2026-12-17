@@ -15,10 +15,12 @@ import sys
 import tempfile
 from pathlib import Path
 
+import healpy as hp
 import numpy as np
+import pytest
 
-from pysanepic import GLS
-from pysanepic.sanepic_io import read_inputs, read_map
+from pysanepic import GLS, DetectorData, GLSParameters, Pointing, make_maps
+from pysanepic.sanepic_io import noise_weights, pointingshift, read_bolometer_info, read_inputs, read_map
 
 ROOT = Path(__file__).parents[1]
 NS, NSEG, NSIDE, DETS = 4096, 16, 16, ["det0", "det1"]
@@ -90,6 +92,107 @@ def test_matches_cpp_sanepic():
     for i in range(3):
         scale = np.abs(ref[i]).max()
         assert np.abs(maps[i] - ref[i]).max() < 1e-5 * scale, i
+
+
+def test_solve_bb():
+    """GLS.solve(bb=...): the residuals divided by that norm(b)^2 instead of
+    this b's (SANEPIC's var00 of the first solve, for the global iterations);
+    info["bb"] is the one used."""
+    with tempfile.TemporaryDirectory() as d:
+        _simulate(d)
+        inp = read_inputs(d, f"{d}/pointings_", f"{d}/bolometer_info.txt", DETS, f"{d}/iSpf_", NS, NS, NSEG, NSIDE)
+    g = GLS(inp["pix"], inp["psi"], inp["weights"], preconditioner="jacobi")
+    m, info = g.solve(inp["tod"], tol=1e-15)
+    assert info["bb"] > 0 and info["residuals"][0] == 1.0
+    m4, info4 = g.solve(inp["tod"], tol=1e-15, bb=4 * info["bb"])
+    assert info4["bb"] == 4 * info["bb"]
+    k = min(len(info["residuals"]), len(info4["residuals"]))
+    np.testing.assert_allclose(info4["residuals"][:k], info["residuals"][:k] / 4, rtol=1e-6)
+    assert info4["iterations"] <= info["iterations"]  # stops when norm(r)^2 <= 4 tol norm(b)^2
+
+
+class _SanepicNoise:
+    """The inverse noise spectrum of the C++ code on the FFT grid of a chunk."""
+
+    def __init__(self, path):
+        self.path = path
+
+    def weights(self, ns, fs):
+        return noise_weights(self.path, NS, ns)
+
+
+def _detectors(d, flag_ext):
+    """The DetectorData of the simulation, read as SANEPIC reads it, with the flags of flag_<det><flag_ext>.bi."""
+    n, fs = NS * NSEG, 19.0  # simulate_sanepic_inputs.py --fsamp
+    ra, dec, psib = (np.fromfile(f"{d}/pointings_{c}.bi") for c in ("ra", "dec", "psi"))
+    offx, offy, psidet = read_bolometer_info(f"{d}/bolometer_info.txt", DETS)
+    out = []
+    for k, det in enumerate(DETS):
+        theta, phi, psi = pointingshift(offx[k], offy[k], np.pi / 2 - dec, ra, psib)
+        pix = hp.ang2pix(NSIDE, theta, np.fmod(phi + 2 * np.pi, 2 * np.pi))
+        flags = np.fromfile(f"{d}/flag_{det}{flag_ext}.bi", np.uint8, count=n) != 0
+        out.append(DetectorData(tod=np.fromfile(f"{d}/data_{det}.bi", count=n), flags=flags, name=det,
+                                pointing=Pointing(pix=pix, psi=psi + psidet[k], nside=NSIDE, coordinates="E"),
+                                sampling_rate_hz=fs, noise=_SanepicNoise(f"{d}/iSpf_{det}")))
+    return out
+
+
+@pytest.mark.parametrize("reduce", [0.0, 30.0])
+def test_matches_cpp_flags_inpaint_iterations(reduce):
+    """Runs of flagged samples and margins inpainted, then global iterations on
+    the previous maps (C++ -q 2 -G -y [-Y], GLSParameters pad_fill/flag_method
+    "inpaint", pad_iterations [pad_reduce]): the same PCG iterations at every
+    global iteration and the same maps. -S 2: only the maps of the global
+    iterations 0, 2 and the last are written."""
+    exe = os.environ.get("SANEPIC_BIN", ROOT / "cpp/sanepic")
+    if not Path(exe).exists():
+        pytest.skip(f"{exe} not found")
+    niter, margin, fs = (3 if not reduce else 12), 512, 19.0
+    with tempfile.TemporaryDirectory() as d:
+        _simulate(d)
+        rng = np.random.default_rng(7)
+        for det in DETS:  # runs of 1 to 60 samples, some across segment boundaries, glitches in the TOD
+            flags = np.zeros(NS * NSEG, np.uint8)
+            for s0 in np.r_[rng.integers(0, NS * NSEG - 60, 80), np.arange(1, NSEG) * NS - 10]:
+                flags[s0 : s0 + rng.integers(1, 61)] = 1
+            flags.tofile(f"{d}/flag_{det}_f.bi")
+            tod = np.fromfile(f"{d}/data_{det}.bi")
+            tod[flags != 0] += 1e5
+            tod.tofile(f"{d}/data_{det}.bi")
+        cmd = ["mpirun", "-n", "4", exe, "-F", d, "-Z", f"{d}/pointings_", "-X", f"{d}/bolometer_info.txt",
+               "-d", "2", "-C", "det0", "-C", "det1", "-k", f"{d}/iSpf_", "-u", str(NS), "-l", str(NS),
+               "-n", str(NSEG), "-N", str(NSIDE), "-p", "1", "-E", "0", "-h", "0", "-i", "0",
+               "-e", "ref", "-O", f"{d}/map", "-m", str(margin), "-q", "2", "-G", "_f", "-y", str(niter), "-S", "2"]
+        if reduce:
+            cmd += ["-Y", f"{reduce:g}"]
+        run = subprocess.run(cmd, capture_output=True, text=True, env=_clean_mpi_env())
+        assert run.returncode == 0, f"SANEPIC failed:\n{run.stdout[-2000:]}\n{run.stderr[-2000:]}"
+        counts = []  # PCG iterations of each global iteration, as printed by the C++
+        for line in run.stdout.splitlines():
+            if line.startswith("iter = 0,"):
+                counts.append(0)
+            elif line.startswith("iter =") and counts:
+                counts[-1] += 1
+        params = GLSParameters(chunk_s=NS / fs, pad_s=margin / fs, pad_fill="inpaint", flag_method="inpaint",
+                               pad_iterations=niter, pad_reduce=reduce, preconditioner="jacobi", min_pol_rcond=0.0, tol=1e-15)
+        res = make_maps(_detectors(d, "_f"), NSIDE, coordinates="E", params=params)
+        last = len(counts) - 1
+        written = sorted(int(f.name.rsplit("_", 1)[1]) - 1 for f in Path(d).glob("map_I_ref_*"))
+        ref = np.array([read_map(f"{d}/map_{c}_ref_{last + 1}", NSIDE) for c in "IQU"])
+    assert written == sorted({*range(0, last + 1, 2), last}), (written, counts)
+    if reduce:
+        assert last < niter, counts  # stopped by the criterion at the start of a global iteration
+    assert len(res.pad_iterations) == len(counts), (res.pad_iterations, counts)
+    # the same path, the sums in another order (FFTW / ducc0, MPI / threads): ~350 iterations agree to 1-2
+    assert all(abs(a - b) <= max(2, 0.02 * b) for a, b in zip(res.pad_iterations, counts)), (res.pad_iterations, counts)
+    maps = np.where(res.maps == hp.UNSEEN, 0.0, res.maps)
+    assert np.array_equal(maps != 0, ref != 0)
+    seen = ref[0] != 0
+    diff = maps - ref
+    diff[0][seen] -= diff[0][seen].mean()  # the I monopole is (almost) unconstrained
+    print(f"PCG iterations python {res.pad_iterations}, C++ {counts}, max |diff| / max |ref| {np.abs(diff).max() / np.abs(ref).max():.1e}")
+    # ~5e-7 here: Q/U solved in every pixel as in the C++ (no min_pol_rcond), some with few hits
+    assert np.abs(diff).max() < 1e-5 * np.abs(ref).max(), np.abs(diff).max(axis=1)
 
 
 def test_block_preconditioner():

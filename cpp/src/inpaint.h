@@ -3,49 +3,62 @@
 
 #include <cmath>
 #include <fftw3.h>
+#include <map>
 
-/*  inpaint_margins  (option -q 2)
+/*  inpaint_gaps  (options -q 2 and -G)
 
-    Fill the margins of a data segment, data[0 .. ns + 2 marge - 1] =
-    (marge generated samples, ns data samples, marge generated samples), with
-    the mean of the noise conditional on the data samples y:
+    Fill the gaps of a data segment of n samples with the mean of the noise
+    conditional on the other samples y (expectation step of the EM
+    map-making, Eq. 12 of the note, on data from which m' was subtracted):
 
         x = -[N^-1]_xx^-1 [N^-1]_xy y
 
-    (expectation step of the EM map-making, no signal estimate: m' = 0).
-    N^-1 is the one of compute_Nm1d: circulant on the nsmarg samples, applied
-    as rfft, times Sp[k] (k = 0 .. nsmarg/2), inverse rfft. On the circle the
-    two margins are one gap of 2 marge samples (right margin, then left one).
+    N^-1 is the one of compute_Nm1d: circulant on the n samples, applied as
+    rfft, times Sp[k] (k = 0 .. n/2), inverse rfft. The gaps are ngap runs of
+    consecutive samples on the circle: run g has the samples
+    (start[g] + j) % n, j = 0 .. len[g] - 1 (the two margins are one run of
+    2 marge samples: right margin, then left one; a run of flagged samples is
+    another one). The values of data on the gaps are not used.
 
-    Solved by PCG; preconditioner: the inverse of the gap block approximated
-    with the orthonormal DST-I, S diag(1 / lambda_k) S, lambda_k the eigenvalue
-    of N^-1 at the frequency k / (2 (2 marge + 1)) (as in pysanepic's
-    conditional_gap_fill). Stops when |r|^2 <= tol |b|^2.
+    Solved by PCG; preconditioner: for each run, the inverse of its block
+    approximated with the orthonormal DST-I, S diag(1 / lambda_k) S,
+    lambda_k the eigenvalue of N^-1 at the frequency k / (2 (len + 1)) (as in
+    pysanepic's conditional_gap_fill). Stops when |r|^2 <= tol |b|^2.
 
     Returns the number of iterations, or -1 if not converged after maxiter
-    (the margins then hold the last iterate).
+    (the gaps then hold the last iterate).
 */
-inline long inpaint_margins(double *data, long ns, long marge, const double *Sp,
-                            double tol = 1e-12, long maxiter = 1000)
+inline long inpaint_gaps(double *data, long n, const long *start, const long *len, long ngap,
+                         const double *Sp, double tol = 1e-12, long maxiter = 1000)
 {
-  if (marge <= 0)
+  long L = 0, Lmax = 0, g, j, k;
+  for (g = 0; g < ngap; g++) {
+    L += len[g];
+    if (len[g] > Lmax)
+      Lmax = len[g];
+  }
+  if (L <= 0)
     return 0;
-  const long n = ns + 2 * marge, nf = n / 2 + 1, L = 2 * marge;
+  const long nf = n / 2 + 1;
 
   double *t = fftw_alloc_real(n);
   fftw_complex *f = fftw_alloc_complex(nf);
-  double *s = fftw_alloc_real(L);
+  double *s = fftw_alloc_real(Lmax);
   fftw_plan fwd = fftw_plan_dft_r2c_1d(n, t, f, FFTW_ESTIMATE);
   fftw_plan bwd = fftw_plan_dft_c2r_1d(n, f, t, FFTW_ESTIMATE);
-  fftw_plan dst = fftw_plan_r2r_1d(L, s, s, FFTW_RODFT00, FFTW_ESTIMATE);
+  std::map<long, fftw_plan> dst;  // one DST-I plan per run length
+  for (g = 0; g < ngap; g++)
+    if (dst.find(len[g]) == dst.end())
+      dst[len[g]] = fftw_plan_r2r_1d(len[g], s, s, FFTW_RODFT00, FFTW_ESTIMATE);
+
+  long *pos = new long[L];  // position on the gaps -> sample
+  for (g = 0, j = 0; g < ngap; g++)
+    for (k = 0; k < len[g]; k++)
+      pos[j++] = (start[g] + k) % n;
 
   double *x = new double[L], *b = new double[L], *r = new double[L];
   double *z = new double[L], *p = new double[L], *q = new double[L];
   double *inv = new double[L];
-  long j, k;
-
-  // position on the gap -> sample: right margin, then left margin
-#define GAP(j) ((j) < marge ? ns + marge + (j) : (j) - marge)
 
   // t -> N^-1 t (unnormalized FFTW: eigenvalues n Sp[k])
   auto filter = [&]() {
@@ -61,21 +74,26 @@ inline long inpaint_margins(double *data, long ns, long marge, const double *Sp,
     for (k = 0; k < n; k++)
       t[k] = 0.0;
     for (j = 0; j < L; j++)
-      t[GAP(j)] = v[j];
+      t[pos[j]] = v[j];
     filter();
     for (j = 0; j < L; j++)
-      out[j] = t[GAP(j)];
+      out[j] = t[pos[j]];
   };
-  // out = S diag(inv) S v, with S = RODFT00 / sqrt(2 (L + 1))
+  // out = S diag(inv) S v on each run, with S = RODFT00 / sqrt(2 (len + 1))
   auto precondition = [&](const double *v, double *out) {
-    for (j = 0; j < L; j++)
-      s[j] = v[j];
-    fftw_execute(dst);
-    for (j = 0; j < L; j++)
-      s[j] *= inv[j];
-    fftw_execute(dst);
-    for (j = 0; j < L; j++)
-      out[j] = s[j] / (2.0 * (L + 1));
+    long o = 0;
+    for (long gg = 0; gg < ngap; gg++) {
+      long l = len[gg];
+      for (j = 0; j < l; j++)
+        s[j] = v[o + j];
+      fftw_execute(dst[l]);
+      for (j = 0; j < l; j++)
+        s[j] *= inv[o + j];
+      fftw_execute(dst[l]);
+      for (j = 0; j < l; j++)
+        out[o + j] = s[j] / (2.0 * (l + 1));
+      o += l;
+    }
   };
   auto dot = [&](const double *u, const double *v) {
     double sum = 0.0;
@@ -88,19 +106,20 @@ inline long inpaint_margins(double *data, long ns, long marge, const double *Sp,
   for (k = 0; k < n; k++)
     t[k] = data[k];
   for (j = 0; j < L; j++)
-    t[GAP(j)] = 0.0;
+    t[pos[j]] = 0.0;
   filter();
   for (j = 0; j < L; j++)
-    b[j] = -t[GAP(j)];
+    b[j] = -t[pos[j]];
 
-  // DST-I mode k + 1 has the frequency (k + 1) / (2 (L + 1)): rfft bin (k + 1) n / (2 (L + 1))
-  for (k = 0; k < L; k++) {
-    double pos = double(k + 1) * double(n) / (2.0 * (L + 1));
-    long i0 = long(pos);
-    double w = pos - i0;
-    double sp = (i0 + 1 < nf) ? (1.0 - w) * Sp[i0] + w * Sp[i0 + 1] : Sp[nf - 1];
-    inv[k] = 1.0 / (double(n) * sp);
-  }
+  // DST-I mode k + 1 of a run of length l has the frequency (k + 1) / (2 (l + 1)): rfft bin (k + 1) n / (2 (l + 1))
+  for (g = 0, j = 0; g < ngap; g++)
+    for (k = 0; k < len[g]; k++, j++) {
+      double fp = double(k + 1) * double(n) / (2.0 * (len[g] + 1));
+      long i0 = long(fp);
+      double w = fp - i0;
+      double sp = (i0 + 1 < nf) ? (1.0 - w) * Sp[i0] + w * Sp[i0 + 1] : Sp[nf - 1];
+      inv[j] = 1.0 / (double(n) * sp);
+    }
 
   double bb = dot(b, b), rr = bb, rz;
   long iter = 0;
@@ -138,15 +157,16 @@ inline long inpaint_margins(double *data, long ns, long marge, const double *Sp,
     }
   }
   for (j = 0; j < L; j++)
-    data[GAP(j)] = x[j];
-#undef GAP
+    data[pos[j]] = x[j];
 
   fftw_destroy_plan(fwd);
   fftw_destroy_plan(bwd);
-  fftw_destroy_plan(dst);
+  for (auto &pl : dst)
+    fftw_destroy_plan(pl.second);
   fftw_free(t);
   fftw_free(f);
   fftw_free(s);
+  delete[] pos;
   delete[] x;
   delete[] b;
   delete[] r;
@@ -155,6 +175,21 @@ inline long inpaint_margins(double *data, long ns, long marge, const double *Sp,
   delete[] q;
   delete[] inv;
   return rr <= tol * bb ? iter : -1;
+}
+
+/*  inpaint_margins  (option -q 2)
+
+    The margins of a data segment, data[0 .. ns + 2 marge - 1] =
+    (marge generated samples, ns data samples, marge generated samples): on
+    the circle one gap of 2 marge samples (right margin, then left one).
+*/
+inline long inpaint_margins(double *data, long ns, long marge, const double *Sp,
+                            double tol = 1e-12, long maxiter = 1000)
+{
+  if (marge <= 0)
+    return 0;
+  long start = ns + marge, len = 2 * marge;
+  return inpaint_gaps(data, ns + 2 * marge, &start, &len, 1, Sp, tol, maxiter);
 }
 
 #endif

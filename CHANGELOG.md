@@ -2,6 +2,37 @@
 
 ## Unreleased
 
+- New `flag_method="inpaint"`: each run of flagged samples of a chunk gets
+  one intensity-only unknown and is inpainted like the margins, in the same CG
+  (the conditional mean of the noise given the other samples), at the first
+  solve; with `pad_iterations`, the runs are then inpainted from the TOD minus
+  the previous maps and have no unknowns, so that the global iterations
+  converge to the GLS without the flagged samples. Works without margins too.
+  New `GLSParameters.pad_reduce` (0 or a factor > 1): each global iteration
+  after the first stops when its residual is that factor below its start,
+  the last one being the first whose residual after one PCG iteration is
+  <= tol. The residuals of every solve are divided by |b|^2 of the first one
+  (`GLS.solve(bb=...)`, `info["bb"]`), as SANEPIC's var00. The padding
+  inpainting runs in threads, one chunk each, on an FFT circle where the two
+  margins are one gap (~30 % fewer CG iterations); `conditional_gap_fill`
+  with `nthreads=1` no longer uses numba's parallel kernels, so it can run in
+  several Python threads at once.
+  The C++ SANEPIC has the same: `-G <ext>` reads flag_<det><ext>.bi (one byte
+  per sample) and gives each run of flagged samples of a segment an I-only
+  virtual pixel, inpainted with the margins (`-q 2`); `-y` then inpaints them
+  from d - P m' with the pixels fixed to 0. `-Y <f>`: the PCG of each global
+  iteration stops when var_n < var0 / f, and the global iterations stop after
+  the one whose criterion at iter = 0 is <= `-T`. `-S <n>`: with `-y`, the maps
+  are written for every n-th global iteration only, and the last. The margin
+  pixels are now intensity only, as in pysanepic (their Q/U, with the Jacobi
+  Q = U = I/2, slowed the PCG: 153 iterations instead of 113 on one year).
+  On one year of 4 detectors at 0.5 Hz (nside 128, 4 h margins, runs of
+  15-30 s every 5 min, 7 % flagged, pad_reduce / -Y 30) the two codes take the
+  same PCG iterations at every global iteration (114/113, then 7, 9, 8, ...,
+  27 global iterations, 340 in all) and give the same maps to 3e-6 uK, with
+  pysanepic on 4 MPI ranks as with threads (1e-10 uK); the B-mode residual of
+  noiseless maps goes from the lensing level (iteration 0) to ~1e-16 uK^2.
+
 - New `GLSParameters.pad_iterations`, with `pad_fill="inpaint"`: global
   iterations after the first solve. Each one inpaints the margins
   conditionally on the TOD minus the sky of the previous maps m',

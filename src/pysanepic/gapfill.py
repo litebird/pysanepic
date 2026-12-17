@@ -1,5 +1,7 @@
 """Conditional Gaussian noise in gaps, using Fourier precision operators."""
 
+import contextlib
+
 import ducc0
 import numpy as np
 
@@ -208,10 +210,15 @@ def conditional_gap_fill(residual, flags, weights, *, draw=True, rng=None, tol=1
     else:
         precondition(r, z)
     p = z.copy()
+    if nthreads == 1:  # plain numpy: the numba kernels may not be called from several threads at once
+        axpy = lambda y, a, v: y.__iadd__(a * v)  # noqa: E731
+        xpby = lambda y, v, a: y.__imul__(a).__iadd__(v)  # noqa: E731
+    else:
+        axpy, xpby = _axpy, _xpby
     rz = float(np.dot(r, z))
     bb = float(np.dot(b, b))
     error, iteration = 0.0 if bb == 0 else 1.0, 0
-    with numba_threads(nthreads):
+    with numba_threads(nthreads) if nthreads > 1 else contextlib.nullcontext():
         while error > tol and iteration < maxiter:
             apply(p, q)
             curvature = float(np.dot(p, q))
@@ -220,8 +227,8 @@ def conditional_gap_fill(residual, flags, weights, *, draw=True, rng=None, tol=1
             if not np.isfinite(rz) or rz <= 0:
                 raise RuntimeError("conditional gap PCG encountered non-positive preconditioned residual")
             alpha = rz / curvature
-            _axpy(x, alpha, p)
-            _axpy(r, -alpha, q)
+            axpy(x, alpha, p)
+            axpy(r, -alpha, q)
             iteration += 1
             new_rr = float(np.dot(r, r))
             # Recheck the true residual periodically and before accepting a draw.
@@ -240,7 +247,7 @@ def conditional_gap_fill(residual, flags, weights, *, draw=True, rng=None, tol=1
             else:
                 precondition(r, z)
             new_rz = float(np.dot(r, z))
-            _xpby(p, z, new_rz / rz)
+            xpby(p, z, new_rz / rz)
             rz = new_rz
             error = new_rr / bb
     if not np.isfinite(error) or error > tol:

@@ -34,13 +34,14 @@ def _problem(ndet, ns, m):
 
 @pytest.mark.parametrize("ndet", [1, 2])
 @pytest.mark.parametrize("ns,m", [(11, 11), (12, 16)])
-def test_conditional_mean_dense(ndet, ns, m):
+@pytest.mark.parametrize("nthreads", [1, 2])  # 1: numpy vector updates (threads of make_maps' inpainting), 2: numba
+def test_conditional_mean_dense(ndet, ns, m, nthreads):
     data, flags, w, U, lam, mu, _ = _problem(ndet, ns, m)
     rng = np.random.default_rng(4)
     state = str(rng.bit_generator.state)
     masked = np.where(flags, np.nan, data)
     filled, info = conditional_gap_fill(masked, flags, w, coupling=U, mode_psd=lam,
-                                        fft_length=m, draw=False, rng=rng, tol=1e-25)
+                                        fft_length=m, draw=False, rng=rng, tol=1e-25, nthreads=nthreads)
     assert info["converged"] and info["residual"] <= 1e-25
     assert np.allclose(filled[flags], mu, rtol=1e-11, atol=1e-12)
     assert np.array_equal(filled[~flags], data[~flags])
@@ -64,6 +65,29 @@ def test_conditional_realizations_dense(ndet, m):
     z = np.linalg.solve(chol, (np.asarray(samples) - mu).T).T
     assert np.max(np.abs(z.mean(axis=0))) < 0.09
     assert np.max(np.abs(np.cov(z, rowvar=False) - np.eye(mu.size))) < 0.13
+
+
+def test_conditional_mean_concurrent_threads():
+    """conditional_gap_fill with nthreads=1 in several Python threads at once
+    (make_maps inpaints the chunks so): the results of the serial calls."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    rng = np.random.default_rng(8)
+    ns, m = 3000, 3400
+    w = one_over_f_weights(m, 10.0, 1.0, 0.5, 2.0)
+    jobs = []
+    for _ in range(12):
+        data = np.cumsum(rng.normal(size=ns))
+        flags = np.zeros(ns, bool)
+        for s0 in rng.integers(0, ns - 80, 6):
+            flags[s0 : s0 + 80] = True
+        jobs.append((data, flags))
+    run = lambda job: conditional_gap_fill(job[0], job[1], w, draw=False, fft_length=m, nthreads=1)[0]
+    serial = [run(j) for j in jobs]
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        threaded = list(pool.map(run, jobs))
+    for a, b in zip(serial, threaded):
+        np.testing.assert_array_equal(a, b)
 
 
 def test_conditional_white_and_dc_null():

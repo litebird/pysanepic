@@ -183,6 +183,129 @@ def test_inpaint_padding_is_the_conditional_mean(flagged):
     # CG to a squared relative residual of 1e-12, with a steep 1/f: ~1e-5 on x
     np.testing.assert_allclose(out[margins], expected, rtol=0, atol=1e-4 * np.abs(expected).max())
     np.testing.assert_array_equal(out[m : m + n], tod)  # the chunk, flagged samples included, is unchanged
+    if flagged:  # fill_flags (flag_method "inpaint"): the flagged samples are the conditional mean as well
+        full = np.empty(n + 2 * m)
+        full[~x] = y[~x]
+        full[x] = -np.linalg.solve(Q[np.ix_(x, x)], Q[np.ix_(x, ~x)] @ y[~x])
+        filled = _pad(tod, m, "inpaint", w, nfft, flags, fill_flags=True)
+        np.testing.assert_allclose(filled, full, rtol=0, atol=1e-4 * np.abs(expected).max())
+
+
+def _flagged(data, rng, glitch=1e5):
+    """data with runs of 1 to 60 flagged samples (~3 %) and glitches there."""
+    out = []
+    for d in data:
+        flags = np.zeros(len(d.tod), bool)
+        for s0 in rng.integers(0, len(d.tod) - 60, len(d.tod) // 1000):
+            flags[s0 : s0 + rng.integers(1, 61)] = True
+        out.append(dataclasses.replace(d, tod=np.where(flags, d.tod + glitch, d.tod), flags=flags))
+    return out
+
+
+@pytest.mark.parametrize("pad_s", [0.0, 300.0])
+def test_flag_inpaint_iterations_remove_the_bias(pad_s):
+    """flag_method "inpaint": one I-only unknown per run of flagged samples,
+    the runs inpainted from the TOD (iteration 0), then from the TOD minus
+    the previous maps with no unknowns (pad_iterations): the maps converge
+    to the sky; the glitches of the flagged samples are never used."""
+    nside, n, fs = 16, 120_000, 10.0
+    rng = np.random.default_rng(0)
+    sky = random_sky(rng, nside)
+    data = _flagged(four_detectors(n, fs, rng, sky, nside), rng)
+    good = make_maps(data, nside, coordinates="E", params=GLSParameters(chunk_s=1200.0, maxiter=1)).maps[1] != hp.UNSEEN
+    common = dict(chunk_s=1200.0, pad_s=pad_s, pad_fill="inpaint", flag_method="inpaint", tol=1e-24, min_pol_rcond=0.0)
+
+    def error(res):  # rms: the few pixels with most samples flagged converge much more slowly
+        err = res.maps[:, good] - sky[:, good]
+        err[0] -= err[0].mean()  # I monopole unconstrained with 1/f weights
+        return np.sqrt(np.mean(err**2))
+
+    first = make_maps(data, nside, coordinates="E", params=GLSParameters(**common))
+    assert first.converged and error(first) < 5e-2 * np.abs(sky).max()
+    res = make_maps(data, nside, coordinates="E", params=GLSParameters(pad_iterations=6, **common))
+    assert len(res.pad_iterations) == 7 and res.pad_iterations[0] == first.iterations and res.converged
+    assert res.hit_map.sum() == sum((~d.flags).sum() for d in data)  # flagged and padded samples are not hits
+    assert error(res) < 0.1 * error(first), (error(res), error(first))
+    assert max(res.pad_iterations[1:]) < res.pad_iterations[0]
+
+
+def test_flag_inpaint_iterations_are_linear():
+    """With flag_method "inpaint" too, the maps of signal + noise minus those of
+    the signal are those of the noise at every global iteration."""
+    nside, fs, chunk = 8, 10.0, 2000
+    rng = np.random.default_rng(5)
+    sky = random_sky(rng, nside)
+    shape = lambda f: 1 + (0.5 / f) ** 2
+    tot = _flagged(noise_data(rng, nside, sky, fs, chunk, 6, shape, 1e-6), rng, glitch=0.0)
+    sig = [dataclasses.replace(d, tod=iqu_tod(sky, hp.ang2pix(nside, d.pointing.theta, d.pointing.phi), d.pointing.psi + d.pol_angle_rad)) for d in tot]
+    noi = [dataclasses.replace(d, tod=t.tod - s.tod) for d, t, s in zip(tot, tot, sig)]
+    params = GLSParameters(chunk_s=chunk / fs, pad_s=50.0, pad_fill="inpaint", flag_method="inpaint", pad_iterations=2, tol=1e-26, min_pol_rcond=0.0)
+    res = [make_maps(x, nside, coordinates="E", params=params) for x in (tot, sig, noi)]
+    maps = [r.maps for r in res]
+    # pixels seen >= 10 times: the few seen 4-5 times, with their Q/U solved (min_pol_rcond=0)
+    # and their samples next to the runs of flagged samples, are solved to 1e-4 only
+    seen = np.all(maps[0] != hp.UNSEEN, axis=0) & (res[0].hit_map >= 10)
+    diff = (maps[0] - maps[1] - maps[2])[:, seen]
+    diff -= diff.mean(axis=1, keepdims=True)
+    noise = maps[2][:, seen] - maps[2][:, seen].mean(axis=1, keepdims=True)
+    assert np.abs(diff).max() < 1e-6 * np.abs(noise).max()
+
+
+def test_pad_reduce():
+    """pad_reduce (SANEPIC -Y): each global iteration stops after that reduction
+    of its residual, all divided by norm(b)^2 of the first solve; the last one
+    is the first whose residual after one PCG iteration is <= tol. Fewer PCG
+    iterations in all than full solves for as many global iterations, and
+    maps as close to the sky."""
+    nside, n, fs = 16, 120_000, 10.0
+    rng = np.random.default_rng(1)
+    sky = random_sky(rng, nside)
+    data = _flagged(four_detectors(n, fs, rng, sky, nside), rng)
+    good = make_maps(data, nside, coordinates="E", params=GLSParameters(chunk_s=2400.0, maxiter=1)).maps[1] != hp.UNSEEN
+    common = dict(chunk_s=2400.0, pad_s=200.0, pad_fill="inpaint", flag_method="inpaint", tol=1e-11, min_pol_rcond=0.0)
+    fast = make_maps(data, nside, coordinates="E", params=GLSParameters(pad_iterations=60, pad_reduce=30.0, **common))
+    k = len(fast.pad_iterations) - 1
+    assert k < 60 and fast.residuals[1] <= 1e-11 and fast.converged, fast.pad_iterations  # stopped by tol
+    full = make_maps(data, nside, coordinates="E", params=GLSParameters(pad_iterations=k, **common))
+    assert fast.pad_iterations[0] == full.pad_iterations[0]  # the first solve to tol in both
+    assert sum(fast.pad_iterations) < sum(full.pad_iterations), (fast.pad_iterations, full.pad_iterations)
+
+    def error(res):  # rms: the few pixels with most samples flagged converge much more slowly
+        err = res.maps[:, good] - sky[:, good]
+        err[0] -= err[0].mean()  # I monopole unconstrained with 1/f weights
+        return np.sqrt(np.mean(err**2))
+
+    assert error(fast) < 1.5 * error(full), (error(fast), error(full))
+    assert error(fast) < 1e-5 * np.abs(sky).max()
+
+
+def test_flag_inpaint_parameters():
+    for kw, match in [
+        (dict(flag_method="inpaint", pad_s=300.0, pad_fill="zeros"), "pad_fill='inpaint'"),
+        (dict(pad_reduce=30.0), "pad_iterations"),
+        (dict(pad_iterations=2, pad_reduce=1.0, flag_method="inpaint"), "pad_reduce"),
+        (dict(pad_iterations=2, pad_reduce=-3.0, flag_method="inpaint"), "pad_reduce"),
+    ]:
+        with pytest.raises(ValueError, match=match):
+            GLSParameters(**kw)
+    GLSParameters(flag_method="inpaint", pad_iterations=2, pad_reduce=30.0)  # no margins: allowed
+
+
+def test_padding_inpainting_threads():
+    """The margins and runs of flagged samples are inpainted in threads, one chunk
+    each: the same maps with 1 and 4 threads."""
+    nside, n, fs = 16, 60_000, 10.0
+    rng = np.random.default_rng(6)
+    sky = random_sky(rng, nside)
+    data = _flagged(four_detectors(n, fs, rng, sky, nside), rng)
+    params = GLSParameters(chunk_s=600.0, pad_s=200.0, pad_fill="inpaint", flag_method="inpaint", pad_iterations=1, tol=1e-20, min_pol_rcond=0.0)
+    one, four = (make_maps(data, nside, coordinates="E", params=params, nthreads=k) for k in (1, 4))
+    # the PCG sums in another order with 4 threads: a few iterations more or less
+    assert all(abs(a - b) <= 0.03 * a for a, b in zip(one.pad_iterations, four.pad_iterations)), (one.pad_iterations, four.pad_iterations)
+    seen = np.all(one.maps != hp.UNSEEN, axis=0)
+    diff = (four.maps - one.maps)[:, seen]
+    diff[0] -= diff[0].mean()
+    assert np.abs(diff).max() < 1e-5 * np.abs(sky).max(), np.abs(diff).max(axis=1)  # ill-conditioned pixels: 3e-6
 
 
 def test_pixel_input_and_generator():
@@ -2910,7 +3033,7 @@ def test_pcg_zero_rhs_and_exact_start():
     g = GLS(pix, None, w)
     x = rng.normal(size=g._nsky)
     b = g._apply(x.copy(), exact=True)
-    y, it, history = g._pcg(b, x.copy(), True, 1e-20, 100, 10, False)
+    y, it, history, _ = g._pcg(b, x.copy(), True, 1e-20, 100, 10, False)
     assert it == 0 and history == [0.0] and np.array_equal(y, x)
 
 
