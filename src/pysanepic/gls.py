@@ -28,6 +28,12 @@ import numpy as np
 
 from .node import abort_on_error, node_of
 
+# Pixel label of a sample with no unknown at all: its row of P (and of the
+# templates) is zero, but its TOD is used, unlike a flagged sample. E.g. the
+# padding margins of a chunk whose offsets are fixed (make_maps with
+# GLSParameters.pad_iterations).
+EXCLUDED = np.iinfo(np.int32).min
+
 
 def resolve_nthreads(nthreads=None):
     """Number of threads per process: `nthreads` if given, else OMP_NUM_THREADS,
@@ -1308,7 +1314,9 @@ class GLS:
         Pixel index of each sample, pix < 2^31 (e.g. HEALPix). Maps have
         max(pix) + 1 pixels; pixels without hits are not solved. Used without
         copies if int32 (chunks with flagged samples are copied, see
-        overwrite_pix). pix < 0 marks
+        overwrite_pix). pix = EXCLUDED (the int32 minimum) marks samples
+        without unknowns whose TOD is used (zero rows of P, e.g. padding with
+        fixed offsets). Other pix < 0 mark
         flagged samples: by default their TOD is not used (taken as 0).
         Samples of a chunk with the same negative value share an
         intensity unknown, local to this rank and discarded: one value per
@@ -1586,12 +1594,13 @@ class GLS:
         for k, p in enumerate(self.ip):
             if self._filled_flags:
                 continue  # negative labels remain excluded, without PCG state
-            flagged = np.flatnonzero(p < 0)
+            neg = (p < 0) & (p != EXCLUDED)  # EXCLUDED: no unknown, not a flag
+            flagged = np.flatnonzero(neg)
             if flagged.size:
                 if not (overwrite_pix and p.flags.writeable):
                     p = p.copy()
                 if flag_method == "act":
-                    edges = np.flatnonzero(np.diff(np.r_[False, p < 0, False].astype(np.int8)))
+                    edges = np.flatnonzero(np.diff(np.r_[False, neg, False].astype(np.int8)))
                     starts, stops = edges[::2], edges[1::2]
                     lengths = stops - starts
                     counts = _act_ncoeff(lengths, rates[k], act_ncoeff)
@@ -2427,10 +2436,10 @@ class GLS:
         ip = self.ip[k]
         if v is None:
             t = np.asarray(tod[k], dtype=float)
-            if self._filled_flags and not np.all(np.isfinite(t[ip < 0])):
+            if self._filled_flags and not np.all(np.isfinite(t[(ip < 0) & (ip != EXCLUDED)])):
                 raise ValueError("flag_method='fill' needs finite gap-filled TOD at flagged samples; make_maps fills it (GapFill)")
             if self.nflag:  # the TOD of flagged samples is not used (it may be NaN)
-                t = np.where((ip < 0) | (ip >= self.nobs), 0.0, t)
+                t = np.where(((ip < 0) & (ip != EXCLUDED)) | (ip >= self.nobs), 0.0, t)
             return t
         t = np.empty(ip.size) if slot is None else slot["t"][: ip.size]
         (_project if slot is None else _project_1)(ip, self._full, c2, s2, pol, *self._grad_arrays(k), loc, t)
