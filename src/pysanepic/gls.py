@@ -2442,7 +2442,7 @@ class GLS:
         samples (one unknown per sample, contiguous unknowns), the inverse of
         its diagonal block of N^-1 approximated as S diag(1 / w(f_j)) S, S the
         orthonormal DST-I of length N = length and f_j = j / (2 (N + 1)) (as
-        gapfill._gap_preconditioner). Runs of the same N are transformed
+        gaps._gap_preconditioner). Runs of the same N are transformed
         together; zero padding them to a fast DST-I length (by ~1%) was 5x
         faster but saved 2 PCG iterations instead of 14 (jobs 23496699, 23466601).
         Returns groups (one per thread) of buckets (N, first unknowns,

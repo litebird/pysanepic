@@ -411,7 +411,7 @@ class GLSParameters:
     chunk_s : N^-1 is applied independently on chunks of this duration [s];
         longer chunks capture lower frequencies but cost more.
     pad_s : each chunk is extended by this duration [s] on both sides before
-        applying N^-1, to avoid the wrap-around of the FFT (SANEPIC's "inpaint").
+        applying N^-1, to avoid the wrap-around of the FFT (as SANEPIC's margins).
         Each margin is fitted by one offset ("virtual pixels", not in the
         output maps); gaps.margin_fill is what they hold. 0 disables it.
     gaps : a :class:`Gaps`, the treatment of the missing samples of each
