@@ -18,7 +18,7 @@ import numpy as np
 import pytest
 from builders import bandpass_data, calibration_data, four_detectors, group_data, iqu_tod, noise_data, random_sky, scan
 
-from pysanepic import ACTCuts, Coordinates, DetectorData, GapFill, GLSParameters, OneOverFNoise, Pointing, Prior, TabulatedNoise, Template, make_maps, one_over_f_weights, pol_angle_template
+from pysanepic import Coordinates, DetectorData, Gaps, GLSParameters, Polynomial, OneOverFNoise, Pointing, Prior, TabulatedNoise, Template, make_maps, one_over_f_weights, pol_angle_template
 
 
 def test_noiseless_recovers_sky():
@@ -67,49 +67,50 @@ def test_padding_noiseless():
     common = dict(chunk_s=1200.0, pad_s=300.0, tol=1e-24, min_pol_rcond=0.0)
 
     # zeros are exactly described by the margin offsets: exact recovery
-    res = make_maps(data, nside, coordinates="E", params=GLSParameters(pad_fill="zeros", **common))
+    res = make_maps(data, nside, coordinates="E", params=GLSParameters(**common))
     assert res.hit_map.sum() == 4 * n  # padded samples are not hits
     err = res.maps[:, good] - sky[:, good]
     err[0] -= err[0].mean()  # I monopole unconstrained with 1/f weights
     assert np.abs(err).max() < 1e-4 * np.abs(sky).max()
 
-    # SANEPIC's extrapolation and the inpainting leave a small bias (unmodelled padding shape)
-    for fill in ("extrapolate", "inpaint"):
-        res = make_maps(data, nside, coordinates="E", params=GLSParameters(pad_fill=fill, **common))
+    # SANEPIC's extrapolation and the conditional mean leave a small bias (unmodelled padding shape)
+    for fill in ("extrapolate", "conditional_mean"):
+        res = make_maps(data, nside, coordinates="E", params=GLSParameters(gaps=Gaps(margin_fill=fill), **common))
         err = res.maps[:, good] - sky[:, good]
         err[0] -= err[0].mean()
         assert np.median(np.abs(err)) < 1e-2 * 1e-4, fill
 
 
-def test_pad_iterations_remove_the_inpainting_bias():
-    """pad_iterations: the margins inpainted from the TOD minus the previous maps,
-    with fixed offsets, converge to the unbiased maps of the zero padding."""
+def test_refills_remove_the_bias_of_the_margins():
+    """refill_iterations: the margins filled from the TOD minus the previous
+    maps, without offsets, converge to the unbiased maps of the zero margins."""
     nside, n, fs = 16, 120_000, 10.0
     rng = np.random.default_rng(0)
     sky = random_sky(rng, nside)
     data = four_detectors(n, fs, rng, sky, nside)
     good = make_maps(data, nside, coordinates="E", params=GLSParameters(chunk_s=1200.0, maxiter=1)).maps[1] != hp.UNSEEN
-    common = dict(chunk_s=1200.0, pad_s=300.0, pad_fill="inpaint", tol=1e-24, min_pol_rcond=0.0)
+    common = dict(chunk_s=1200.0, pad_s=300.0, tol=1e-24, min_pol_rcond=0.0)
 
     def error(res):
         err = res.maps[:, good] - sky[:, good]
         err[0] -= err[0].mean()  # I monopole unconstrained with 1/f weights
         return np.abs(err).max()
 
-    first = make_maps(data, nside, coordinates="E", params=GLSParameters(**common))
-    assert first.pad_iterations is None
-    res = make_maps(data, nside, coordinates="E", params=GLSParameters(pad_iterations=3, **common))
-    assert len(res.pad_iterations) == 4 and res.pad_iterations[0] == first.iterations
-    assert res.iterations == res.pad_iterations[-1] and res.converged
+    first = make_maps(data, nside, coordinates="E", params=GLSParameters(gaps=Gaps(margin_fill="conditional_mean"), **common))
+    assert first.solve_iterations == [first.iterations] and first.fill_iterations > 0
+    gaps = Gaps(margin_fill="conditional_mean", refill_iterations=3)
+    res = make_maps(data, nside, coordinates="E", params=GLSParameters(gaps=gaps, **common))
+    assert len(res.solve_iterations) == 4 and res.solve_iterations[0] == first.iterations
+    assert res.iterations == res.solve_iterations[-1] and res.converged
     assert res.hit_map.sum() == 4 * n
     assert error(res) < 0.05 * error(first), (error(res), error(first))
     # the warm start: each solve needs fewer iterations than the first one
-    assert max(res.pad_iterations[1:]) < res.pad_iterations[0]
+    assert max(res.solve_iterations[1:]) < res.solve_iterations[0]
 
 
-def test_pad_iterations_are_linear():
+def test_refills_are_linear():
     """The maps of signal + noise minus those of the signal are those of the
-    noise, at every pad iteration (each one is linear in the TOD and m')."""
+    noise, at every refill (each one is linear in the TOD and m')."""
     nside, fs, chunk = 8, 10.0, 2000
     rng = np.random.default_rng(5)
     sky = random_sky(rng, nside)
@@ -117,7 +118,8 @@ def test_pad_iterations_are_linear():
     tot = noise_data(rng, nside, sky, fs, chunk, 6, shape, 1e-6)
     sig = [dataclasses.replace(d, tod=iqu_tod(sky, hp.ang2pix(nside, d.pointing.theta, d.pointing.phi), d.pointing.psi + d.pol_angle_rad)) for d in tot]
     noi = [dataclasses.replace(d, tod=t.tod - s.tod) for d, t, s in zip(tot, tot, sig)]
-    params = GLSParameters(chunk_s=chunk / fs, pad_s=50.0, pad_fill="inpaint", pad_iterations=2, tol=1e-26, min_pol_rcond=0.0)
+    params = GLSParameters(chunk_s=chunk / fs, pad_s=50.0, gaps=Gaps(margin_fill="conditional_mean", refill_iterations=2),
+                           tol=1e-26, min_pol_rcond=0.0)
     maps = [make_maps(x, nside, coordinates="E", params=params).maps for x in (tot, sig, noi)]
     seen = np.all(maps[0] != hp.UNSEEN, axis=0)
     diff = (maps[0] - maps[1] - maps[2])[:, seen]
@@ -126,42 +128,71 @@ def test_pad_iterations_are_linear():
     assert np.abs(diff).max() < 1e-6 * np.abs(noise).max()
 
 
-def test_pad_iterations_parameters():
+def test_gaps_parameters():
+    """Gaps checks its own fields, and GLSParameters what depends on pad_s."""
     for kw, match in [
-        (dict(pad_iterations=1, pad_s=300.0, pad_fill="extrapolate"), "inpaint"),
-        (dict(pad_iterations=1, pad_fill="inpaint"), "pad_s"),
-        (dict(pad_iterations=-1, pad_s=300.0, pad_fill="inpaint"), "pad_iterations"),
+        (dict(refill_iterations=1, margin_fill="extrapolate"), "conditional_mean"),
+        (dict(refill_iterations=-1, margin_fill="conditional_mean"), "refill_iterations"),
+        (dict(refill_tol=0.1), "refill_iterations"),
+        (dict(refill_iterations=2, refill_tol=30.0, margin_fill="conditional_mean"), "refill_tol"),
+        (dict(unknowns="offset", fill="conditional_draw"), "needs fill"),
+        (dict(unknowns="sample", fill="linear"), "needs fill"),
+        (dict(unknowns=None), "needs fill"),
+        (dict(unknowns=None, fill="conditional_draw", margin_fill="conditional_mean", refill_iterations=1), "conditional_draw"),
+        (dict(fill="zeros"), "did you mean 'zero'"),
+        (dict(unknowns="samples"), "did you mean 'sample'"),
+        (dict(margin_fill="inpaint"), "margin_fill"),
+        (dict(fill_tol=1e-8), "conditional"),
+        (dict(seed=3), "random"),
+        (dict(seed=-1, unknowns=None, fill="linear"), "seed"),
+        (dict(fill_preconditioner="diagonal", margin_fill="conditional_mean"), "fill_preconditioner"),
+    ]:
+        with pytest.raises(ValueError, match=match):
+            Gaps(**kw)
+    for kw, match in [
+        (dict(gaps=Gaps(margin_fill="conditional_mean")), "pad_s"),
+        (dict(gaps=Gaps(unknowns="offset", fill="conditional_mean"), pad_s=300.0), "margin_fill='conditional_mean'"),
+        (dict(gaps=Gaps(margin_fill="conditional_mean", refill_iterations=1), pad_s=300.0, subpixel_order=1), "subpixel_order"),
     ]:
         with pytest.raises(ValueError, match=match):
             GLSParameters(**kw)
+    with pytest.raises(TypeError, match="Gaps"):
+        GLSParameters(gaps="offset")
+    GLSParameters(gaps=Gaps(unknowns="offset", fill="conditional_mean", refill_iterations=2, refill_tol=1 / 30))  # no margins
 
 
-def test_inpaint_with_a_prior():
-    """_pad with prior = P m': margins inpainted from tod - prior; the chunk is unchanged."""
-    from pysanepic.mapmaker import _pad
+def _fill_one(gaps, tod, m, w, nfft, flags=None, prior=None):
+    """The TOD of one chunk with the fills of `gaps`."""
+    from pysanepic.gaps import _chunk_fill, _run_fills
 
+    entry, fill = _chunk_fill(gaps, 0, tod, flags, None, m, prior=prior, nfft=nfft, weights=w)
+    return entry if fill is None else _run_fills([([fill], None)], gaps, 1)[0][0][1]
+
+
+def test_conditional_fill_with_a_prior():
+    """The refills: margins filled from tod - prior (P m'); the chunk is unchanged."""
     n, m, nfft = 150, 20, 200
     rng = np.random.default_rng(4)
     w = one_over_f_weights(nfft, 10.0, 1.0, 0.5, 2.0)
     tod = np.cumsum(rng.standard_normal(n))
     prior = np.sin(np.arange(n) / 7.0)
-    out = _pad(tod, m, "inpaint", w, nfft, prior=prior)
+    gaps = Gaps(margin_fill="conditional_mean")
+    out = _fill_one(gaps, tod, m, w, nfft, prior=prior)
     np.testing.assert_array_equal(out[m : m + n], tod)
-    ref = _pad(tod - prior, m, "inpaint", w, nfft)
+    ref = _fill_one(gaps, tod - prior, m, w, nfft)
     np.testing.assert_allclose(out[:m], ref[:m], rtol=0, atol=1e-12 * np.abs(ref).max())
     np.testing.assert_allclose(out[-m:], ref[-m:], rtol=0, atol=1e-12 * np.abs(ref).max())
-    # a prior equal to the TOD leaves no noise to inpaint
-    assert np.all(_pad(tod, m, "inpaint", w, nfft, prior=tod)[:m] == 0)
+    # a prior equal to the TOD leaves no noise to fill
+    assert np.all(_fill_one(gaps, tod, m, w, nfft, prior=tod)[:m] == 0)
 
 
 @pytest.mark.parametrize("flagged", [False, True])
-def test_inpaint_padding_is_the_conditional_mean(flagged):
-    """pad_fill="inpaint": x = -[N^-1]_xx^-1 [N^-1]_xy y, with dense matrices.
+def test_conditional_margins_are_the_conditional_mean(flagged):
+    """margin_fill="conditional_mean": x = -[N^-1]_xx^-1 [N^-1]_xy y, with dense matrices.
 
     N^-1 is the principal block (chunk + margins) of the circulant precision on
-    the FFT grid, as in the GLS; flagged samples are missing too and kept."""
-    from pysanepic.mapmaker import _pad
-
+    the FFT grid, as in the GLS; flagged samples are missing too, and hold 0
+    (fill "zero") or the conditional mean as well (fill "conditional_mean")."""
     n, m, nfft = 150, 20, 200
     rng = np.random.default_rng(3)
     w = one_over_f_weights(nfft, 10.0, 1.0, 0.5, 2.0)
@@ -169,7 +200,7 @@ def test_inpaint_padding_is_the_conditional_mean(flagged):
     flags = np.zeros(n, bool)
     if flagged:
         flags[[0, 60, 61, 62, n - 1]] = True
-    out = _pad(tod, m, "inpaint", w, nfft, flags if flagged else None)
+    out = _fill_one(Gaps(margin_fill="conditional_mean"), tod, m, w, nfft, flags if flagged else None)
 
     kernel = np.fft.irfft(w, nfft)
     Q = kernel[(np.arange(nfft)[:, None] - np.arange(nfft)[None, :]) % nfft][: n + 2 * m, : n + 2 * m]
@@ -182,12 +213,13 @@ def test_inpaint_padding_is_the_conditional_mean(flagged):
     expected = expected[np.isin(np.flatnonzero(x), margins)]
     # CG to a squared relative residual of 1e-12, with a steep 1/f: ~1e-5 on x
     np.testing.assert_allclose(out[margins], expected, rtol=0, atol=1e-4 * np.abs(expected).max())
-    np.testing.assert_array_equal(out[m : m + n], tod)  # the chunk, flagged samples included, is unchanged
-    if flagged:  # fill_flags (flag_method "inpaint"): the flagged samples are the conditional mean as well
+    np.testing.assert_array_equal(out[m : m + n], np.where(flags, 0.0, tod))  # the valid samples are unchanged
+    if flagged:  # the flagged samples are the conditional mean as well
         full = np.empty(n + 2 * m)
         full[~x] = y[~x]
         full[x] = -np.linalg.solve(Q[np.ix_(x, x)], Q[np.ix_(x, ~x)] @ y[~x])
-        filled = _pad(tod, m, "inpaint", w, nfft, flags, fill_flags=True)
+        gaps = Gaps(unknowns="offset", fill="conditional_mean", margin_fill="conditional_mean")
+        filled = _fill_one(gaps, tod, m, w, nfft, flags)
         np.testing.assert_allclose(filled, full, rtol=0, atol=1e-4 * np.abs(expected).max())
 
 
@@ -203,35 +235,40 @@ def _flagged(data, rng, glitch=1e5):
 
 
 @pytest.mark.parametrize("pad_s", [0.0, 300.0])
-def test_flag_inpaint_iterations_remove_the_bias(pad_s):
-    """flag_method "inpaint": one I-only unknown per run of flagged samples,
-    the runs inpainted from the TOD (iteration 0), then from the TOD minus
-    the previous maps with no unknowns (pad_iterations): the maps converge
-    to the sky; the glitches of the flagged samples are never used."""
+def test_flag_refills_remove_the_bias(pad_s):
+    """unknowns "offset" with fill "conditional_mean": one I-only unknown per
+    run of flagged samples, the runs filled from the TOD (first solve), then
+    from the TOD minus the previous maps with no unknowns (the refills): the
+    maps converge to the sky; the glitches of the flagged samples are never used."""
     nside, n, fs = 16, 120_000, 10.0
     rng = np.random.default_rng(0)
     sky = random_sky(rng, nside)
     data = _flagged(four_detectors(n, fs, rng, sky, nside), rng)
     good = make_maps(data, nside, coordinates="E", params=GLSParameters(chunk_s=1200.0, maxiter=1)).maps[1] != hp.UNSEEN
-    common = dict(chunk_s=1200.0, pad_s=pad_s, pad_fill="inpaint", flag_method="inpaint", tol=1e-24, min_pol_rcond=0.0)
+    margin_fill = "conditional_mean" if pad_s else "zero"
+    common = dict(chunk_s=1200.0, pad_s=pad_s, tol=1e-24, min_pol_rcond=0.0)
+
+    def params(refills):
+        gaps = Gaps(unknowns="offset", fill="conditional_mean", margin_fill=margin_fill, refill_iterations=refills)
+        return GLSParameters(gaps=gaps, **common)
 
     def error(res):  # rms: the few pixels with most samples flagged converge much more slowly
         err = res.maps[:, good] - sky[:, good]
         err[0] -= err[0].mean()  # I monopole unconstrained with 1/f weights
         return np.sqrt(np.mean(err**2))
 
-    first = make_maps(data, nside, coordinates="E", params=GLSParameters(**common))
+    first = make_maps(data, nside, coordinates="E", params=params(0))
     assert first.converged and error(first) < 5e-2 * np.abs(sky).max()
-    res = make_maps(data, nside, coordinates="E", params=GLSParameters(pad_iterations=6, **common))
-    assert len(res.pad_iterations) == 7 and res.pad_iterations[0] == first.iterations and res.converged
+    res = make_maps(data, nside, coordinates="E", params=params(6))
+    assert len(res.solve_iterations) == 7 and res.solve_iterations[0] == first.iterations and res.converged
     assert res.hit_map.sum() == sum((~d.flags).sum() for d in data)  # flagged and padded samples are not hits
     assert error(res) < 0.1 * error(first), (error(res), error(first))
-    assert max(res.pad_iterations[1:]) < res.pad_iterations[0]
+    assert max(res.solve_iterations[1:]) < res.solve_iterations[0]
 
 
-def test_flag_inpaint_iterations_are_linear():
-    """With flag_method "inpaint" too, the maps of signal + noise minus those of
-    the signal are those of the noise at every global iteration."""
+def test_flag_refills_are_linear():
+    """With the runs of flagged samples filled too, the maps of signal + noise
+    minus those of the signal are those of the noise at every refill."""
     nside, fs, chunk = 8, 10.0, 2000
     rng = np.random.default_rng(5)
     sky = random_sky(rng, nside)
@@ -239,7 +276,8 @@ def test_flag_inpaint_iterations_are_linear():
     tot = _flagged(noise_data(rng, nside, sky, fs, chunk, 6, shape, 1e-6), rng, glitch=0.0)
     sig = [dataclasses.replace(d, tod=iqu_tod(sky, hp.ang2pix(nside, d.pointing.theta, d.pointing.phi), d.pointing.psi + d.pol_angle_rad)) for d in tot]
     noi = [dataclasses.replace(d, tod=t.tod - s.tod) for d, t, s in zip(tot, tot, sig)]
-    params = GLSParameters(chunk_s=chunk / fs, pad_s=50.0, pad_fill="inpaint", flag_method="inpaint", pad_iterations=2, tol=1e-26, min_pol_rcond=0.0)
+    gaps = Gaps(unknowns="offset", fill="conditional_mean", margin_fill="conditional_mean", refill_iterations=2)
+    params = GLSParameters(chunk_s=chunk / fs, pad_s=50.0, gaps=gaps, tol=1e-26, min_pol_rcond=0.0)
     res = [make_maps(x, nside, coordinates="E", params=params) for x in (tot, sig, noi)]
     maps = [r.maps for r in res]
     # pixels seen >= 10 times: the few seen 4-5 times, with their Q/U solved (min_pol_rcond=0)
@@ -251,24 +289,30 @@ def test_flag_inpaint_iterations_are_linear():
     assert np.abs(diff).max() < 1e-6 * np.abs(noise).max()
 
 
-def test_pad_reduce():
-    """pad_reduce (SANEPIC -Y): each global iteration stops after that reduction
-    of its residual, all divided by norm(b)^2 of the first solve; the last one
-    is the first whose residual after one PCG iteration is <= tol. Fewer PCG
-    iterations in all than full solves for as many global iterations, and
-    maps as close to the sky."""
+def test_refill_tol():
+    """refill_tol: each refill stops at that fraction of its starting
+    residual, all divided by norm(b)^2 of the first solve; the last one is the
+    first whose residual after one PCG iteration is <= tol. Fewer PCG
+    iterations in all than full solves for as many refills, and maps as close
+    to the sky."""
     nside, n, fs = 16, 120_000, 10.0
     rng = np.random.default_rng(1)
     sky = random_sky(rng, nside)
     data = _flagged(four_detectors(n, fs, rng, sky, nside), rng)
     good = make_maps(data, nside, coordinates="E", params=GLSParameters(chunk_s=2400.0, maxiter=1)).maps[1] != hp.UNSEEN
-    common = dict(chunk_s=2400.0, pad_s=200.0, pad_fill="inpaint", flag_method="inpaint", tol=1e-11, min_pol_rcond=0.0)
-    fast = make_maps(data, nside, coordinates="E", params=GLSParameters(pad_iterations=60, pad_reduce=30.0, **common))
-    k = len(fast.pad_iterations) - 1
-    assert k < 60 and fast.residuals[1] <= 1e-11 and fast.converged, fast.pad_iterations  # stopped by tol
-    full = make_maps(data, nside, coordinates="E", params=GLSParameters(pad_iterations=k, **common))
-    assert fast.pad_iterations[0] == full.pad_iterations[0]  # the first solve to tol in both
-    assert sum(fast.pad_iterations) < sum(full.pad_iterations), (fast.pad_iterations, full.pad_iterations)
+    common = dict(chunk_s=2400.0, pad_s=200.0, tol=1e-11, min_pol_rcond=0.0)
+
+    def params(refills, refill_tol=None):
+        gaps = Gaps(unknowns="offset", fill="conditional_mean", margin_fill="conditional_mean",
+                    refill_iterations=refills, refill_tol=refill_tol)
+        return GLSParameters(gaps=gaps, **common)
+
+    fast = make_maps(data, nside, coordinates="E", params=params(60, 1 / 30))
+    k = len(fast.solve_iterations) - 1
+    assert k < 60 and fast.residuals[1] <= 1e-11 and fast.converged, fast.solve_iterations  # stopped by tol
+    full = make_maps(data, nside, coordinates="E", params=params(k))
+    assert fast.solve_iterations[0] == full.solve_iterations[0]  # the first solve to tol in both
+    assert sum(fast.solve_iterations) < sum(full.solve_iterations), (fast.solve_iterations, full.solve_iterations)
 
     def error(res):  # rms: the few pixels with most samples flagged converge much more slowly
         err = res.maps[:, good] - sky[:, good]
@@ -279,29 +323,18 @@ def test_pad_reduce():
     assert error(fast) < 1e-5 * np.abs(sky).max()
 
 
-def test_flag_inpaint_parameters():
-    for kw, match in [
-        (dict(flag_method="inpaint", pad_s=300.0, pad_fill="zeros"), "pad_fill='inpaint'"),
-        (dict(pad_reduce=30.0), "pad_iterations"),
-        (dict(pad_iterations=2, pad_reduce=1.0, flag_method="inpaint"), "pad_reduce"),
-        (dict(pad_iterations=2, pad_reduce=-3.0, flag_method="inpaint"), "pad_reduce"),
-    ]:
-        with pytest.raises(ValueError, match=match):
-            GLSParameters(**kw)
-    GLSParameters(flag_method="inpaint", pad_iterations=2, pad_reduce=30.0)  # no margins: allowed
-
-
-def test_padding_inpainting_threads():
-    """The margins and runs of flagged samples are inpainted in threads, one chunk
+def test_conditional_fills_threads():
+    """The margins and runs of flagged samples are filled in threads, one chunk
     each: the same maps with 1 and 4 threads."""
     nside, n, fs = 16, 60_000, 10.0
     rng = np.random.default_rng(6)
     sky = random_sky(rng, nside)
     data = _flagged(four_detectors(n, fs, rng, sky, nside), rng)
-    params = GLSParameters(chunk_s=600.0, pad_s=200.0, pad_fill="inpaint", flag_method="inpaint", pad_iterations=1, tol=1e-20, min_pol_rcond=0.0)
+    gaps = Gaps(unknowns="offset", fill="conditional_mean", margin_fill="conditional_mean", refill_iterations=1)
+    params = GLSParameters(chunk_s=600.0, pad_s=200.0, gaps=gaps, tol=1e-20, min_pol_rcond=0.0)
     one, four = (make_maps(data, nside, coordinates="E", params=params, nthreads=k) for k in (1, 4))
     # the PCG sums in another order with 4 threads: a few iterations more or less
-    assert all(abs(a - b) <= 0.03 * a for a, b in zip(one.pad_iterations, four.pad_iterations)), (one.pad_iterations, four.pad_iterations)
+    assert all(abs(a - b) <= 0.03 * a for a, b in zip(one.solve_iterations, four.solve_iterations)), (one.solve_iterations, four.solve_iterations)
     seen = np.all(one.maps != hp.UNSEEN, axis=0)
     diff = (four.maps - one.maps)[:, seen]
     diff[0] -= diff[0].mean()
@@ -463,7 +496,7 @@ def test_common_modes_exact_gls():
         flags[1, 30:36] = flags[3, 70] = True
         labels = np.where(flags, -1 - np.arange(ns), pix)
         g = GLS(labels, psi, w, min_pol_rcond=0.0, angle_dtype=np.float64, common_modes=[([0, 1, 2], U, lam)])
-        x, info = g.solve(np.where(flags, np.nan, tod), tol=1e-26, maxiter=1000)
+        x, info = g.solve(np.where(flags, 0., tod), tol=1e-26, maxiter=1000)
         assert info["converged"]
 
         lag = (np.arange(ns)[:, None] - np.arange(ns)[None, :]) % ns
@@ -512,7 +545,7 @@ def test_templates_exact_gls():
     g = GLS(np.where(flags, -1 - np.arange(ns), pix), psi, w, min_pol_rcond=0.0, angle_dtype=np.float64,
             common_modes=[([0, 1, 2], U, lam)], templates=templates, template_dtype=np.float64)
     assert g.namp == 4
-    x, info = g.solve(np.where(flags, np.nan, tod), tol=1e-26, maxiter=1000)
+    x, info = g.solve(np.where(flags, 0., tod), tol=1e-26, maxiter=1000)
     assert info["converged"]
 
     lag = (np.arange(ns)[:, None] - np.arange(ns)[None, :]) % ns
@@ -713,8 +746,8 @@ def test_calibration_noiseless():
 
 
 @pytest.mark.parametrize("ncoeff", [None, 3, 32])
-def test_calibration_act_flags(ncoeff):
-    """flag_method="act" with calibration: the cuts (also Legendre ones, in
+def test_calibration_polynomial_flags(ncoeff):
+    """Gaps(unknowns=Polynomial(...)) with calibration: the cuts (also Legendre ones, in
     chunk workers) are reused between iterations; gains and maps are recovered
     as without flags, and the flagged TOD is never read."""
     from pysanepic import CalibrationParameters
@@ -729,7 +762,7 @@ def test_calibration_act_flags(ncoeff):
             flags[start:start + length] = True
         flagged.append(dataclasses.replace(d, tod=np.where(flags, np.nan, d.tod), flags=flags))
     params = GLSParameters(chunk_s=1200.0, tol=1e-24, min_pol_rcond=0.0, angle_dtype=np.float64,
-                           flag_method=ACTCuts(ncoeff=ncoeff))
+                           gaps=Gaps(unknowns=Polynomial(ncoeff=ncoeff)))
     r = make_maps(flagged, nside, coordinates="E", params=params, nthreads=2,
                   calibration=CalibrationParameters(gain_period_s=per / fs, n_iter=3))
     assert r.converged
@@ -781,9 +814,10 @@ def test_calibration_masked_flags_sine_and_warm_start(monkeypatch):
 
 def test_flag_methods_noiseless_response():
     """Signal response with no noise, i.e. the bias of each flag treatment:
-    marginalize, act and conditional_mean with the true sky_model are exact;
-    conditional_mean is biased linearly in the sky_model error; the local
-    SANEPIC fill is biased (a white sky is its worst case: ~20% rms here)."""
+    one unknown per sample, a polynomial per run and the conditional mean
+    without unknowns with the true sky_model are exact; the conditional mean
+    is biased linearly in the sky_model error; the linear SANEPIC fill is
+    biased (a white sky is its worst case: ~20% rms here)."""
     nside, n, fs = 8, 60_000, 10.0
     rng = np.random.default_rng(3)
     sky = random_sky(rng, nside)
@@ -803,12 +837,12 @@ def test_flag_methods_noiseless_response():
         err[0] -= err[0].mean()  # I monopole unconstrained with 1/f weights
         return err / np.abs(sky).max()
 
-    conditional = {"flag_method": GapFill(mode="conditional_mean")}
-    for err in (error(), error(flag_method="act"), error(sky, **conditional)):
+    conditional = {"gaps": Gaps(unknowns=None, fill="conditional_mean")}
+    for err in (error(), error(gaps=Gaps(unknowns=Polynomial())), error(sky, **conditional)):
         assert np.abs(err).max() < 1e-8
     assert np.allclose(error(0 * sky, **conditional), 2 * error(0.5 * sky, **conditional), rtol=0, atol=1e-8)
     assert np.abs(error(0 * sky, **conditional)).max() > 0.1
-    assert np.sqrt(np.mean(error(flag_method=GapFill()) ** 2)) > 0.01
+    assert np.sqrt(np.mean(error(gaps=Gaps(unknowns=None, fill="linear")) ** 2)) > 0.01
 
 
 def test_calibration_unsolved_pol():
@@ -2171,7 +2205,7 @@ def test_flags_exact_gls():
     one_each = -1 - np.arange(ns)  # a distinct negative label per sample: one unknown each
     g = GLS(np.where(flags, one_each, pix), psi, np.tile(w, (nchunk, 1)), min_pol_rcond=0.0, angle_dtype=np.float64)
     assert g.nflag == flags.sum()
-    m, info = g.solve(np.where(flags, np.nan, tod), tol=1e-26, maxiter=500)
+    m, info = g.solve(np.where(flags, 0., tod), tol=1e-26, maxiter=500)
     assert info["converged"]
 
     lag = (np.arange(ns)[:, None] - np.arange(ns)[None, :]) % ns
@@ -2207,7 +2241,7 @@ def _flagged_gls_case(flag_preconditioner, order):
     labels = -1 - np.arange(ns) if order == "reversed" else -1 - rng.permutation(ns) if order == "shuffled" else np.arange(-ns, 0)
     g = GLS(np.where(flags, labels, pix), psi, np.tile(w, (nchunk, 1)), min_pol_rcond=0.0, angle_dtype=np.float64,
             flag_preconditioner=flag_preconditioner)
-    return g, np.where(flags, np.nan, tod)
+    return g, np.where(flags, 0., tod)  # the GLS uses the TOD as given: finite
 
 
 @pytest.mark.parametrize("order", ["forward", "reversed", "shuffled"])
@@ -2284,7 +2318,7 @@ def test_flag_sine_preconditioner_shared_unknowns():
     res = {}
     for prec in ("diagonal", "sine"):
         g = GLS(np.where(flags, labels, pix), psi, w, min_pol_rcond=0.0, angle_dtype=np.float64, flag_preconditioner=prec)
-        res[prec] = g.solve(np.where(flags, np.nan, tod), tol=1e-24, maxiter=3000)
+        res[prec] = g.solve(np.where(flags, 0., tod), tol=1e-24, maxiter=3000)
         assert res[prec][1]["converged"]
     assert g.nflag == 400
     assert sorted(n for group in g._sine for n, first, _ in group for _ in first) == [100]  # the exclusive run only
@@ -2311,7 +2345,7 @@ def test_flag_preconditioner_singular_weights():
     for prec in ("diagonal", "sine"):
         g = GLS(np.where(flags, labels, pix), psi, np.tile(w, (nchunk, 1)), min_pol_rcond=0.0,
                 angle_dtype=np.float64, flag_preconditioner=prec)
-        m, info = g.solve(np.where(flags, np.nan, tod), tol=1e-24, maxiter=3000)
+        m, info = g.solve(np.where(flags, 0., tod), tol=1e-24, maxiter=3000)
         assert info["converged"]
         sols[prec] = m
     m0, m1 = sols["diagonal"], sols["sine"]
@@ -2366,8 +2400,8 @@ def test_flags_in_make_maps():
             flagged.append(f)
             # pad_s > 0 too: the padding must not use the flagged samples
         # the gap (100 s) is split with split_gap_s=60
-        configs = [dict(pad_s=pad, flag_method=method, split_gap_s=split)
-                   for pad in (0.0, 120.0) for method in ("marginalize", "offset") for split in (np.inf, 60.0)]
+        configs = [dict(pad_s=pad, gaps=Gaps(unknowns=unknowns), split_gap_s=split)
+                   for pad in (0.0, 120.0) for unknowns in ("sample", "offset") for split in (np.inf, 60.0)]
         res = [
             make_maps([dataclasses.replace(d, tod=np.where(f, bad, d.tod), flags=f) for d, f in zip(data, flagged)],
                       nside, coordinates="E", params=dataclasses.replace(params, **cfg))
@@ -2381,8 +2415,8 @@ def test_flags_in_make_maps():
     assert ref.hit_map.sum() - out[1e3][0].hit_map.sum() == sum(f.sum() for f in flagged)
     with pytest.raises(ValueError, match="flags"):
         dataclasses.replace(data[0], flags=np.zeros(n, int))
-    with pytest.raises(ValueError, match="flag_method"):
-        make_maps(data, nside, params=GLSParameters(flag_method="drop"))
+    with pytest.raises(TypeError, match="flag_method"):
+        GLSParameters(flag_method="offset")  # now GLSParameters.gaps
 
 
 def _dense_gls(pix, psi, cinv, npix, pol=True):

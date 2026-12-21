@@ -106,7 +106,7 @@ lengths, integer pixels within $[0, 12\,n_\text{side}^2)$, valid `nside` and
 | `pol_efficiency` | Polarization efficiency γ (default 1) |
 | `sampling_rate_hz` | Sampling rate [Hz] |
 | `noise` | The noise model: a `OneOverFNoise` or a `TabulatedNoise`, see below |
-| `flags` | Boolean array like `tod`, `True` for samples to exclude, or `None`; see [flagged samples](parameters.md#flagged-samples) |
+| `flags` | Boolean array like `tod`, `True` for samples to exclude, or `None`; see [flagged samples](parameters.md#flagged-samples-and-margins) |
 | `name` | The detector, or `None`: {func}`~pysanepic.estimate_noise` averages the spectrum over the `DetectorData` with the same name |
 | `dipole` | The dipole signal in the TOD [K], like `tod`, or `None`; needed for [calibration](#calibration) |
 
@@ -127,38 +127,40 @@ its existing flags:
 ```python
 from dataclasses import replace
 import numpy as np
-from pysanepic import ACTCuts, GLSParameters, make_maps
+from pysanepic import Gaps, GLSParameters, Polynomial, make_maps
 
 flags = np.zeros(detector.tod.size, dtype=bool) if detector.flags is None else detector.flags.copy()
 flags[100:110] = True
 flagged_detector = replace(detector, flags=flags)
 
-params = GLSParameters(flag_method=ACTCuts(ncoeff=3))  # quadratic cut model
+params = GLSParameters(gaps=Gaps(unknowns=Polynomial(ncoeff=3)))  # a quadratic per run
 result = make_maps([flagged_detector], nside, params=params)
 ```
 
-Choose `flag_method` independently of the length threshold `split_gap_s`:
+`GLSParameters.gaps` ({class}`~pysanepic.Gaps`) sets what the GLS fits on
+the flagged samples (`unknowns`) and what their TOD holds (`fill`),
+independently of the length threshold `split_gap_s`:
 
-| Method | Gap treatment | Specific settings |
+| `unknowns` | Gap treatment | Allowed `fill` |
 |---|---|---|
-| `"marginalize"` (default) | One free value per flagged sample, exact for the retained chunk model | None |
-| `"offset"` | One constant per contiguous run | None |
-| `ACTCuts(ncoeff=None)` (or `"act"`) | Legendre coefficients per run | `ncoeff`: None for the ACT rule, a positive integer, or a callable |
-| `GapFill(mode="local_white")` | Fixed synthetic values, no gap unknowns in the map solve | `mode`, `seed`; the conditional modes also use `tol`, `maxiter` and `preconditioner` |
+| `"sample"` (default) | One free value per flagged sample, exact for the retained chunk model | `"zero"` |
+| `"offset"` | One constant per contiguous run | `"zero"`, `"conditional_mean"` |
+| `Polynomial(ncoeff=None)` | Legendre coefficients per run; `ncoeff`: None for the ACT rule, a positive integer, or a callable | `"zero"` |
+| `None` | No unknowns: the filled TOD is used as data (approximate) | `"linear"`, `"conditional_mean"`, `"conditional_draw"` |
 
 Runs at least `split_gap_s=300` seconds long are dropped and split the chunk
-before this treatment; use `np.inf` to retain every run, or 0 to split every
-run. This splitting is disabled for DetectorGroup. Conditional filling:
+before this treatment; use `np.inf` to keep every run, or 0 to split every
+run. This splitting is disabled for DetectorGroup. With `pad_s > 0`,
+`Gaps.margin_fill` sets the TOD of the padding margins. Conditional fill:
 
 ```python
-from pysanepic import GapFill
-
-params = GLSParameters(flag_method=GapFill(
-    mode="constrained",  # "local_white" is the default; "conditional_mean" is deterministic
+params = GLSParameters(gaps=Gaps(
+    unknowns=None,
+    fill="conditional_draw",     # "conditional_mean" is deterministic
     seed=42,
-    tol=1e-12,
-    maxiter=1000,
-    preconditioner="sine",  # default; None disables preconditioning
+    fill_tol=1e-12,
+    fill_maxiter=1000,
+    fill_preconditioner="sine",  # default; None disables preconditioning
 ))
 # sky_estimate is a prior model or preliminary map, in the output coordinates
 # and at this nside (or provided as alm). For noise-only TOD use a zero model.
@@ -166,20 +168,21 @@ result = make_maps([flagged_detector], nside, params=params, sky_model=sky_estim
 ```
 
 The conditional fill is exact for the supplied residual/noise model, then
-fixed during the approximate gap-filled map solve: it does not make that
-solve equivalent to exact marginalization or a Gibbs sampler. The seed is
+fixed during the approximate filled map solve: it does not make that solve
+equivalent to exact marginalization or a Gibbs sampler. The seed is
 reproducible for the same input, chunking and MPI assignment, generally not
 after redistributing data. `GLSParameters.tol`/`maxiter` control the map
-solve separately from `GapFill.tol`/`maxiter`; `result.gap_fill_iterations`
-is the largest number of gap CG iterations (over all chunks and ranks), to
-compare with `GapFill.maxiter`. Each class validates its own options: the CG
-settings with `mode="local_white"` raise ValueError, a seed with
-`"conditional_mean"` warns.
+solve separately from `Gaps.fill_tol`/`fill_maxiter`;
+`result.fill_iterations` is the largest number of fill CG iterations (over
+all chunks and ranks), to compare with `fill_maxiter`. Instead of a
+`sky_model`, `refill_iterations` fills the samples again from the previous
+maps (with `"conditional_mean"`). Each option is validated with the others:
+CG settings without a conditional fill, or a seed without a random one,
+raise ValueError, and a misspelt value suggests the closest one.
 
-`ACTCuts` and `GapFill` are unreleased additions; use the
-development checkout. See [flagged-sample parameters](parameters.md#flagged-samples),
+See [flagged samples and margins](parameters.md#flagged-samples-and-margins),
 [seed behavior with MPI](parameters.md#random-seeds-and-mpi), and the
-[saved benchmark notebook](notebooks/flags) (marginalize, offset and splitting).
+[saved benchmark notebook](notebooks/flags) ("sample", "offset" and splitting).
 
 ## Conventions
 
@@ -326,7 +329,7 @@ result = make_maps([group, *other_detectors], nside)
 
 The detectors of a group must have the same number of samples and sampling
 rate, and a group must be on one MPI process; its chunks are not split at
-gaps (`split_gap_s`), flagged samples are handled by `flag_method`.
+gaps (`split_gap_s`), flagged samples are handled by `GLSParameters.gaps`.
 $N^{-1}$ is applied with the Woodbury identity, one detector at a time
 (see [correlated noise](algorithm.md#correlated-noise)). Common modes slow
 down the PCG; `GLSParameters(coarse_nside=1)` brings the iterations back to

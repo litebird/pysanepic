@@ -32,7 +32,7 @@ def test_chunk_workers_repeat_with_different_completion_order(monkeypatch, priva
     templates = rng.normal(size=(nc, ns, 2))
     monkeypatch.setattr(kernels, "_PRIVATE_MAPS_BYTES", 4e9 if private else 0)
     g = GLS(pix, None, np.ones((nc, ns // 2 + 1)), nthreads=nthreads,
-            flag_method="act", flag_sampling_rate_hz=10., act_ncoeff=19,
+            polynomials=[[(20, 40, 19)]] * nc,
             templates=[(k, templates[k, :, 0], 0) for k in range(nc)],
             shared_templates=[(k, templates[k, :, 1], 0) for k in range(nc)])
     v = rng.normal(size=g._nsky + g.nflag + g.namp + g._nsh_loc)

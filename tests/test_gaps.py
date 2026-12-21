@@ -1,12 +1,12 @@
-"""Conditional gap statistics against independent dense Gaussian formulae."""
+"""Conditional gap statistics against independent dense Gaussian formulae,
+and the conditional fills of make_maps (Gaps)."""
 
 import dataclasses
-import warnings
 
 import numpy as np
 import pytest
 
-from pysanepic import (CalibrationParameters, CommonMode, DetectorData, DetectorGroup, GapFill, GLSParameters, OneOverFNoise,
+from pysanepic import (CalibrationParameters, CommonMode, DetectorData, DetectorGroup, Gaps, GLSParameters, OneOverFNoise,
                        Pointing, conditional_gap_fill, make_maps, one_over_f_weights)
 
 
@@ -177,7 +177,7 @@ def test_sine_preconditioner_accelerates_steep_noise():
 
 
 def test_sine_preconditioner_spd_white_full_and_null_dc():
-    from pysanepic.gapfill import _gap_preconditioner
+    from pysanepic.gaps import _gap_preconditioner
 
     ns = 95
     flags = np.zeros((1, ns), bool)
@@ -206,9 +206,9 @@ def test_sine_preconditioner_spd_white_full_and_null_dc():
     with pytest.raises(ValueError, match="preconditioner"):
         conditional_gap_fill(data, flags[0], w[0], preconditioner="invalid")
     with pytest.raises(ValueError, match="preconditioner"):
-        GapFill(preconditioner=None)  # local_white has no CG
+        Gaps(unknowns=None, fill="linear", fill_preconditioner=None)  # "linear" has no CG
     with pytest.raises(ValueError, match="preconditioner"):
-        GapFill(mode="constrained", preconditioner="invalid")
+        Gaps(unknowns=None, fill="conditional_draw", fill_preconditioner="invalid")
 
 
 def test_conditional_dc_null_draw_statistics():
@@ -225,7 +225,7 @@ def test_conditional_dc_null_draw_statistics():
     assert np.max(np.abs(np.cov(z, rowvar=False) - np.eye(2))) < 0.15
 
 
-@pytest.mark.parametrize("fill", ["conditional_mean", "constrained"])
+@pytest.mark.parametrize("fill", ["conditional_mean", "conditional_draw"])
 @pytest.mark.parametrize("pad_s", [0., 0.5])
 @pytest.mark.parametrize("grouped", [False, True])
 def test_conditional_make_maps(fill, pad_s, grouped):
@@ -244,30 +244,27 @@ def test_conditional_make_maps(fill, pad_s, grouped):
                                 sampling_rate_hz=fs, noise=OneOverFNoise(net_ukrts=40., fknee_hz=0.5, fmin_hz=0.05)))
     modes = [CommonMode(coupling=np.array([1., 0.8]), noise=OneOverFNoise(net_ukrts=60., fknee_hz=0.8, fmin_hz=0.05))]
     pack = lambda ds: [DetectorGroup(detectors=ds, modes=modes)] if grouped else ds
-    method = GapFill(mode=fill, tol=1e-20, seed=9 if fill == "constrained" else 0)
-    params = GLSParameters(flag_method=method, pad_s=pad_s, split_gap_s=2., chunk_s=30., angle_dtype=np.float64, tol=1e-22)
+    gaps = Gaps(unknowns=None, fill=fill, margin_fill="conditional_mean" if pad_s else "zero", fill_tol=1e-20,
+                seed=9 if fill == "conditional_draw" else 0)
+    params = GLSParameters(gaps=gaps, pad_s=pad_s, split_gap_s=2., chunk_s=30., angle_dtype=np.float64, tol=1e-22)
     a = make_maps(pack(dets), nside, coordinates="E", params=params, sky_model=sky)
     bad = [dataclasses.replace(d, tod=np.where(d.flags, 1e30, d.tod)) for d in dets]
     b = make_maps(pack(bad), nside, coordinates="E", params=params, sky_model=sky, nthreads=2)
     assert a.converged and b.converged
-    assert 0 < a.gap_fill_iterations < method.maxiter
+    assert 0 < a.fill_iterations < gaps.fill_maxiter
     assert np.allclose(a.maps, b.maps, rtol=0, atol=1e-9)
     assert a.hit_map.sum() == sum((~d.flags).sum() for d in dets)
     assert all(np.isnan(d.tod[d.flags]).all() for d in dets)
-    with warnings.catch_warnings(record=True) as caught:  # conditional_mean: the seed has no effect, and says so
-        warnings.simplefilter("always")
-        other = dataclasses.replace(params, flag_method=dataclasses.replace(method, seed=10))
-    assert any("seed has no effect" in str(w.message) for w in caught) == (fill == "conditional_mean")
-    c = make_maps(pack(dets), nside, coordinates="E", params=other, sky_model=sky)
-    if fill == "conditional_mean":
+    if fill == "conditional_mean":  # no random numbers: no seed
         assert np.allclose(a.maps, sky, rtol=0, atol=1e-10)
-        assert np.array_equal(a.maps, c.maps)
+        with pytest.raises(ValueError, match="seed"):
+            dataclasses.replace(gaps, seed=10)
     else:
+        other = dataclasses.replace(params, gaps=dataclasses.replace(gaps, seed=10))
+        c = make_maps(pack(dets), nside, coordinates="E", params=other, sky_model=sky)
         assert not np.allclose(a.maps, c.maps, rtol=0, atol=1e-10)
     with pytest.raises(ValueError, match="sky_model"):
         make_maps(pack(dets), nside, params=params)
-    with pytest.raises(ValueError, match="GapFill"):
-        make_maps(pack(dets), nside, params=dataclasses.replace(params, flag_method="sanepic"), sky_model=sky)
 
 
 def test_conditional_calibration_reuse():
@@ -288,7 +285,7 @@ def test_conditional_calibration_reuse():
                                 sampling_rate_hz=fs, noise=OneOverFNoise(net_ukrts=40., fknee_hz=0.5, fmin_hz=0.05)))
     group = DetectorGroup(detectors=dets, modes=[CommonMode(coupling=np.array([1., 0.8]),
                           noise=OneOverFNoise(net_ukrts=60., fknee_hz=0.8, fmin_hz=0.05))])
-    params = GLSParameters(flag_method=GapFill(mode="conditional_mean"), chunk_s=30., angle_dtype=np.float64, tol=1e-22)
+    params = GLSParameters(gaps=Gaps(unknowns=None, fill="conditional_mean"), chunk_s=30., angle_dtype=np.float64, tol=1e-22)
     result = make_maps([group], nside, coordinates="E", params=params, sky_model=sky,
                        calibration=CalibrationParameters(n_iter=2))
     assert result.calibration_iterations == 2 and result.converged
