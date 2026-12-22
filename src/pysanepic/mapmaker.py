@@ -1183,12 +1183,14 @@ def _make_maps_refill(data, nside, coordinates, params, comm, nthreads, verbose)
     the previous maps, without unknowns, each starting from the previous
     solution; with refill_tol, each of these stops at that fraction of its
     starting residual, and the last one is the first whose residual after
-    one PCG iteration is <= tol."""
+    one PCG iteration is <= tol, or, after more than 5 refills, is not 2
+    times below that of 5 refills earlier (stagnation)."""
     data = list(data)
     gaps = params.gaps
     res, _, x, info = _make_maps(data, nside, coordinates, params, comm, nthreads, verbose)
     counts, fills, bb = [res.iterations], [res.fill_iterations], info["bb"]
     root = comm is None or comm.rank == 0
+    first = []  # with refill_tol, the residual after one PCG iteration of each refill
     for k in range(gaps.refill_iterations):
         prev = np.where(res.maps == hp.UNSEEN, 0.0, res.maps)
         new, _, x, info = _make_maps(data, nside, coordinates, params, comm, nthreads, verbose,
@@ -1207,6 +1209,13 @@ def _make_maps_refill(data, nside, coordinates, params, comm, nthreads, verbose)
                 print(f"refill {k + 1}: residual {new.residuals[min(1, len(new.residuals) - 1)]:.3e} "
                       f"after one PCG iteration <= tol: the last one")
             break
+        if gaps.refill_tol:
+            first.append(new.residuals[1])
+            if len(first) > 5 and first[-1] > first[-6] / 2:  # the same rule as the C++ -Y
+                if verbose and root:
+                    print(f"refill {k + 1}: residual {first[-1]:.3e} after one PCG iteration not 2 times below "
+                          f"that of 5 refills earlier ({first[-6]:.3e}): the last one, not converged")
+                break
     res.solve_iterations = counts
     res.fill_iterations = max(fills)
     return res

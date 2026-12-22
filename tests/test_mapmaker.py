@@ -323,6 +323,32 @@ def test_refill_tol():
     assert error(fast) < 1e-5 * np.abs(sky).max()
 
 
+def test_refill_tol_stagnation():
+    """With a tol that is never reached, the refills with refill_tol stop when
+    the residual after one PCG iteration stagnates (after more than 5 refills,
+    not 2 times below that of 5 refills earlier), here at the rounding errors;
+    without refill_tol they are all done."""
+    nside, fs, chunk = 8, 10.0, 2000
+    rng = np.random.default_rng(5)
+    data = noise_data(rng, nside, random_sky(rng, nside), fs, chunk, 6, lambda f: 1 + (0.5 / f) ** 2, 1e-6)
+
+    def solve(refills, refill_tol, tol=1e-40):
+        gaps = Gaps(margin_fill="conditional_mean", refill_iterations=refills, refill_tol=refill_tol)
+        return make_maps(data, nside, coordinates="E", params=GLSParameters(
+            chunk_s=chunk / fs, pad_s=50.0, gaps=gaps, tol=tol, maxiter=100,
+            min_pol_rcond=1e-3))  # no Q/U in the pixels that hardly constrain them
+
+    res = solve(100, 1 / 30)
+    k = len(res.solve_iterations) - 1
+    assert 5 < k < 100 and not res.converged, res.solve_iterations
+    assert res.residuals[1] < 1e-25, res.residuals  # not stopped while still converging
+    assert len(solve(k + 2, None).solve_iterations) == k + 3
+    ref = solve(100, 1 / 30, tol=1e-24)  # stopped by tol: the same maps
+    assert ref.converged
+    seen = res.maps != hp.UNSEEN
+    assert np.abs(res.maps - ref.maps)[seen].max() < 1e-9 * np.abs(ref.maps[seen]).max()
+
+
 def test_conditional_fills_threads():
     """The margins and runs of flagged samples are filled in threads, one chunk
     each: the same maps with 1 and 4 threads."""

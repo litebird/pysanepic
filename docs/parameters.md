@@ -410,8 +410,10 @@ usually suffice for the margins, the runs of flagged samples need more.
 With `refill_tol` (a fraction in (0, 1), the C++ `-Y` is its inverse) each
 refill stops when its residual is that fraction of its start, and the
 refills stop after the first one whose residual after one PCG iteration is
-≤ `tol`; `refill_iterations` is then a maximum. The residuals of every
-solve are divided by $\lvert b\rvert^2$ of the first one, as SANEPIC's
+≤ `tol`. They also stop if they stagnate: after more than 5 refills, when
+that residual is not 2 times below the one of 5 refills earlier
+(`MapResult.converged` is then `False`). `refill_iterations` is then a
+maximum. The residuals of every solve are divided by $\lvert b\rvert^2$ of the first one, as SANEPIC's
 `var00`. The refills read the data `refill_iterations + 1` times and are
 not available with calibration, `sky_model`, templates or sub-pixel terms.
 
