@@ -87,7 +87,7 @@ def test_prior_shift_not_retained_during_pcg(monkeypatch, mean, shared):
     values = rng.normal(size=pix.shape)
     tod = sky[pix] + mean * values
     pix[:, 10:14] = [-1, -2, -3, -4]
-    tod[:, 10:14] = np.nan
+    tod[:, 10:14] = 0.0  # flagged: the GLS needs a finite TOD
     templates = [(k, values[k], 0) for k in range(2)]
     prior = (np.ones(1), np.array([mean]))
     opts = {"shared_templates": templates, "shared_prior": prior} if shared else {"templates": templates, "prior": prior}

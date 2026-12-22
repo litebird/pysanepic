@@ -10,12 +10,10 @@ chunks and noise weights itself, with one set of conventions documented here.
 """
 
 import functools
-from concurrent.futures import ThreadPoolExecutor
 import time
 import warnings
 from types import SimpleNamespace
-from collections.abc import Callable
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field
 from enum import Enum
 
 import ducc0
@@ -23,10 +21,10 @@ import healpy as hp
 import numba
 import numpy as np
 
-from .gls import EXCLUDED, GLS, fast_fft_length, numba_threads, one_over_f_weights, psd_weights, resolve_nthreads, two_angle
-from .gls import _GapFilledTOD, _Timings, _timing_table, _Q2, _TRIG_COS, _TRIG_SIN, _add_pol, _axpy, _calibrated, _fill_columns, _project_iqu, _validate_act_ncoeff
+from .gls import GLS, fast_fft_length, numba_threads, one_over_f_weights, psd_weights, resolve_nthreads, two_angle
+from .gls import _Timings, _timing_table, _Q2, _TRIG_COS, _TRIG_SIN, _add_pol, _axpy, _calibrated, _fill_columns, _project_iqu
 from .node import abort_on_error, node_of
-from .gapfill import conditional_gap_fill, _validate_gap_solve, _validate_gap_preconditioner
+from .gaps import Gaps, _chunk_fill, _chunk_labels, _flag_runs, _run_fills
 
 
 class Coordinates(str, Enum):
@@ -238,8 +236,8 @@ class DetectorData:
 
     flags: boolean array like `tod`, True for samples to exclude (glitches,
     gaps, ...), or None. Flagged samples do not enter the maps and their TOD is
-    not used (it may be NaN). By default each one is fitted by an unknown of
-    its own; GLSParameters.flag_method selects other treatments.
+    not read (it may be NaN). By default each one is fitted by an unknown of
+    its own; GLSParameters.gaps selects other treatments.
 
     dipole: the dipole signal in the TOD (K, like `tod`), or None; needed with
     calibration (see :class:`CalibrationParameters`), and then subtracted from
@@ -355,13 +353,14 @@ class MapResult:
         constrained amplitudes. None otherwise.
     calibration_iterations : with calibration, the number of calibration
         iterations done (n_iter, or fewer with gain_tol). None otherwise.
-    pad_iterations : with GLSParameters.pad_iterations, the PCG iterations
-        of each solve, the first one (m' = 0, free margin offsets) included;
-        `iterations` and `residuals` are those of the last one. None otherwise.
-    gap_fill_iterations : with a conditional :class:`GapFill`, the largest
-        number of CG iterations of a gap fill (over the chunks or DetectorGroup
-        chunks of every rank; with calibration, of the last pass), to compare
-        with GapFill.maxiter. None otherwise.
+    solve_iterations : the PCG iterations of the first solve and of each
+        refill (Gaps.refill_iterations); one value without refills (with
+        calibration, of the last solve). `iterations` and `residuals` are
+        those of the last one.
+    fill_iterations : with a conditional fill (see :class:`Gaps`), the
+        largest number of CG iterations of a fill (over the chunks or
+        DetectorGroup chunks of every rank and the solves; with calibration,
+        of the last pass), to compare with Gaps.fill_maxiter. None otherwise.
     gradient : with GLSParameters.subpixel_order >= 1, (2, npix) the
         gradient of I in each pixel, in K per pixel side sqrt(4 pi / npix),
         along theta (south) and phi (east) at the center of the pixel;
@@ -394,183 +393,12 @@ class MapResult:
     templates: dict | None = None
     template_covariance: dict | None = None
     calibration_iterations: int | None = None
-    gap_fill_iterations: int | None = None
-    pad_iterations: list | None = None
+    solve_iterations: list | None = None
+    fill_iterations: int | None = None
     gradient: np.ndarray | None = None
     hessian: np.ndarray | None = None
     calibration: "CalibrationParameters | None" = None
     template_definitions: dict | None = None
-
-
-class _FlagTreatment:
-    """What make_maps does with the flagged samples of a GLSParameters.flag_method
-    (from _flag_treatment): their pixel labels for GLS (`_labels`: negative,
-    a repeated label is one unknown; -1 for the treatments of GLS itself), the
-    TOD fill (`_local_fill`: once, before the GLS setup; `_conditional`: after
-    it, conditional on the valid noise; `_seed` of the random fills) and the
-    flag arguments of GLS (`_gls_args`)."""
-
-    _local_fill = False
-    _conditional = False
-    _seed = 0
-
-    def _labels(self, flagged):
-        """The labels of the flagged samples `flagged` (a mask) of a chunk."""
-        return -1
-
-    def _gls_args(self, fs):
-        """The flag arguments of GLS for the sampling rates `fs` of the chunks."""
-        raise NotImplementedError
-
-    def _check(self, fit):
-        """Raise ValueError if the treatment cannot be used with `fit` (a _Fit or None)."""
-
-
-@dataclass(frozen=True)
-class _Marginalize(_FlagTreatment):
-    """flag_method "marginalize": one unknown per flagged sample."""
-
-    def _labels(self, flagged):
-        return -1 - np.arange(int(flagged.sum()), dtype=np.int32)
-
-    def _gls_args(self, fs):
-        return {"flag_method": "marginalize"}
-
-
-@dataclass(frozen=True)
-class _Offset(_Marginalize):
-    """flag_method "offset": one unknown per run of flagged samples (repeated
-    labels, for the "marginalize" method of GLS)."""
-
-    def _labels(self, flagged):
-        starts, stops = _flag_runs(flagged)
-        return np.repeat(-1 - np.arange(starts.size, dtype=np.int32), stops - starts)
-
-
-@dataclass(frozen=True)
-class _Inpaint(_Offset):
-    """flag_method "inpaint": one unknown per run of flagged samples (intensity
-    only, as "offset"), whose TOD is inpainted like the margins of pad_fill
-    "inpaint" (the mean of the noise conditional on the valid samples, in the
-    same CG as the margins); with GLSParameters.pad_iterations, the runs are
-    inpainted from the TOD minus the previous maps and have no unknowns, as
-    the margins (SANEPIC -G). The first solve fits the offsets to the inpainted
-    TOD (GLS use_flagged_tod)."""
-
-    def _gls_args(self, fs):
-        return {"flag_method": "marginalize", "use_flagged_tod": True}
-
-
-@dataclass(frozen=True, kw_only=True)
-class ACTCuts(_FlagTreatment):
-    """GLSParameters.flag_method: each run of flagged samples is fitted by its
-    own polynomial coefficients (the compressed cut model of Naess et al. 2025,
-    Sect. 3.3.3), and its TOD is set to 0 (no random filling). Exact GLS with
-    these extra unknowns: no bias if the flags do not depend on the noise.
-
-    ncoeff : None (default), positive integer, or callable. None keeps the
-        paper's rule (from the gap duration, tuned for ACT, not for LiteBIRD),
-        an integer fixes the number of coefficients per gap (1: offset, 3:
-        quadratic), and a callable takes (gap lengths array in samples,
-        sampling rate in Hz) and returns a positive integer scalar or an
-        array of counts, one per gap. Counts are capped at the gap length
-        (all of them: the same as "marginalize"); high orders use discrete
-        orthonormal polynomials spanning the same space. Pure, deterministic
-        callables preserve reproducibility and the calibration setup reused
-        between iterations.
-    """
-
-    ncoeff: int | Callable | None = None
-
-    def __post_init__(self):
-        _validate_act_ncoeff(self.ncoeff)
-
-    def _gls_args(self, fs):
-        return {"flag_method": "act", "flag_sampling_rate_hz": fs, "act_ncoeff": self.ncoeff}
-
-
-@dataclass(frozen=True, kw_only=True)
-class GapFill(_FlagTreatment):
-    """GLSParameters.flag_method: flagged samples have no unknowns; their TOD
-    is filled once, held fixed during the map solve, and their pointing and
-    template rows are excluded (Patanchon et al. 2008, Sect. 3.6). Approximate:
-    it can bias the signal, especially on large scales.
-
-    mode : "local_white" (default; SANEPIC's fill: a line fitted to the valid
-        samples within 20 samples of each run, plus white noise with the rms
-        of the fit residual), "conditional_mean" or "constrained" (the mean,
-        or a random draw, of the noise in the gaps conditional on the valid
-        noise residuals of the chunk, jointly across a DetectorGroup, with the
-        GLS noise model; the padding is filled too). The conditional modes
-        need make_maps' sky_model, subtracted before conditioning: their bias
-        is linear in its error. Not a Gibbs sampler.
-    seed : non-negative integer, default 0, of the random fills
-        ("local_white", "constrained"), with independent streams per MPI rank.
-        Reproducible for the same inputs, flags, order, chunking and MPI
-        partition; a changed thread count can leave rounding differences.
-        Calibration resets the stream each pass. A non-zero seed with
-        "conditional_mean" (no random numbers) warns.
-    tol, maxiter : squared relative residual threshold (default 1e-12) and
-        maximum CG iterations (default 1000) of each conditional fill; failure
-        raises RuntimeError. MapResult.gap_fill_iterations has the largest
-        number used.
-    preconditioner : "sine" (default: own-noise sine blocks for long gaps,
-        diagonal scaling for short ones) or None (plain CG); the true residual
-        controls convergence in either case.
-
-    tol, maxiter and preconditioner are for the conditional modes: values
-    other than the defaults with "local_white" raise ValueError.
-    """
-
-    mode: str = "local_white"
-    seed: int = 0
-    tol: float = 1e-12
-    maxiter: int = 1000
-    preconditioner: str | None = "sine"
-
-    def __post_init__(self):
-        if self.mode not in ("local_white", "conditional_mean", "constrained"):
-            raise ValueError(f"GapFill.mode must be 'local_white', 'conditional_mean' or 'constrained', not {self.mode!r}")
-        if isinstance(self.seed, (bool, np.bool_)) or not isinstance(self.seed, (int, np.integer)) or self.seed < 0:
-            raise ValueError("GapFill.seed must be a non-negative integer")
-        _validate_gap_solve(self.tol, self.maxiter)
-        _validate_gap_preconditioner(self.preconditioner)
-        default = {f.name: f.default for f in fields(self)}
-        if self.mode == "local_white" and any(getattr(self, k) != default[k] for k in ("tol", "maxiter", "preconditioner")):
-            raise ValueError("GapFill tol, maxiter and preconditioner are for mode='conditional_mean' or 'constrained'")
-        if self.mode == "conditional_mean" and self.seed != default["seed"]:
-            warnings.warn("GapFill.seed has no effect with mode='conditional_mean': no random numbers", stacklevel=3)
-
-    @property
-    def _local_fill(self):
-        return self.mode == "local_white"
-
-    @property
-    def _conditional(self):
-        return self.mode != "local_white"
-
-    @property
-    def _seed(self):
-        return self.seed
-
-    def _gls_args(self, fs):
-        return {"flag_method": "fill"}
-
-    def _check(self, fit):
-        if self._conditional and (fit is None or fit.sky is None):
-            raise ValueError("a conditional GapFill requires sky_model to condition noise residuals "
-                             "(pass a zero model for noise-only TOD)")
-
-
-def _flag_treatment(method, fit):
-    """GLSParameters.flag_method as a _FlagTreatment, checked for `fit` (a _Fit or None)."""
-    if isinstance(method, str) and method in ("marginalize", "offset", "act", "inpaint"):
-        method = {"marginalize": _Marginalize, "offset": _Offset, "act": ACTCuts, "inpaint": _Inpaint}[method]()
-    if not isinstance(method, (ACTCuts, GapFill, _Marginalize)):
-        hint = " (now GapFill(...))" if method == "sanepic" else ""
-        raise ValueError(f"Unknown flag_method {method!r}{hint}: use 'marginalize', 'offset', 'inpaint', 'act', ACTCuts(...) or GapFill(...)")  # noqa: TRY004
-    method._check(fit)
-    return method
 
 
 @dataclass(kw_only=True)
@@ -583,38 +411,14 @@ class GLSParameters:
     chunk_s : N^-1 is applied independently on chunks of this duration [s];
         longer chunks capture lower frequencies but cost more.
     pad_s : each chunk is extended by this duration [s] on both sides before
-        applying N^-1, to avoid the wrap-around of the FFT (SANEPIC's "inpaint").
-        The padding is fitted by one offset per margin ("virtual pixels", not in
-        the output maps). 0 disables it.
-    pad_fill : "zeros", "extrapolate" (SANEPIC's choice: linear extrapolation
-        tapered to the chunk mean) or "inpaint" (the margins are the mean of
-        the noise conditional on the chunk, -[N^-1]_xx^-1 [N^-1]_xy y, with
-        the N^-1 of the GLS; flagged samples are not conditioned on; one CG
-        per chunk). Zeros are exactly described by the margin offsets, so they
-        add no bias; "extrapolate" and "inpaint" leave a small unmodelled
-        signal that 1/f weighting spreads into the map, but with a steep 1/f
-        noise (drifting data) they reduce the edge effects more.
-    pad_iterations : with pad_fill "inpaint", the number of global
-        iterations after the first solve (0: none, the default). Each one
-        inpaints the margins conditionally on the TOD minus the sky of the
-        previous maps m', -[N^-1]_xx^-1 [N^-1]_xy (y - P m'), so that they
-        hold the noise alone, fixes the offsets of the margins to 0 (no
-        virtual pixels) and starts the PCG from the previous solution. This
-        removes the bias of "inpaint" (the sky signal inpainted as if it were
-        noise) and keeps its lower noise at large scales; two iterations
-        usually suffice. The data are read pad_iterations + 1 times (a
-        generator is turned into a list). Not with calibration, sky_model,
-        templates or subpixel_order > 0. MapResult.pad_iterations gives the
-        PCG iterations of each solve. With flag_method "inpaint", the runs of
-        flagged samples are inpainted and fixed in the same way (then
-        pad_s may be 0); they need more iterations than the margins.
-    pad_reduce : with pad_iterations, 0 (default: every solve to tol) or a
-        factor > 1: in the global iterations after the first solve, the PCG
-        stops as soon as norm(r)^2 is this factor below its start (or at
-        tol), and the global iterations stop after the first solve whose
-        norm(r)^2 / norm(b)^2 after one PCG iteration is <= tol (the
-        previous maps are then the solution): pad_iterations is then the
-        maximum (SANEPIC -Y). Fewer PCG iterations for the same maps.
+        applying N^-1, to avoid the wrap-around of the FFT (as SANEPIC's margins).
+        Each margin is fitted by one offset ("virtual pixels", not in the
+        output maps); gaps.margin_fill is what they hold. 0 disables it.
+    gaps : a :class:`Gaps`, the treatment of the missing samples of each
+        chunk: the runs of flagged samples shorter than split_gap_s (their
+        unknowns and their fill) and the padding margins (their fill), and
+        the refills. Default Gaps(): one unknown per flagged sample (the
+        exact GLS without them) and zero margins.
     pol : solve for I/Q/U (True) or I only.
     preconditioner : "block" (3x3 I/Q/U block per pixel) or "jacobi" (SANEPIC's).
     min_pol_rcond : Q/U are solved only in pixels whose polarization-angle
@@ -628,17 +432,6 @@ class GLSParameters:
         iterations than 1e-10.
     angle_dtype : storage of twice the polarization angle: np.float32 (4 bytes
         per sample, angle error ~1e-7 rad) or np.float64 (exact).
-    flag_method : how runs of flagged samples (DetectorData.flags) shorter than
-        split_gap_s are handled: "marginalize" (one unknown per sample, the
-        exact GLS without them; ~70 bytes per flagged sample), "offset" (one
-        unknown per run, its samples set to 0), "inpaint" (one unknown per run,
-        its samples inpainted like the margins of pad_fill "inpaint", which
-        it needs when pad_s > 0; with pad_iterations they are inpainted from
-        the TOD minus the previous maps and have no unknowns), an :class:`ACTCuts` (local
-        polynomial coefficients per run; "act" is ACTCuts()), or a
-        :class:`GapFill` (no unknowns: the gaps are filled and their pointing
-        rows excluded, as in SANEPIC; approximate, it can bias the signal).
-        The options of each treatment are in its own class.
     fft_dtype : precision of the FFTs applying N^-1 to the PCG search
         directions: np.float64 (default) or np.float32 (~45% faster FFTs; the
         right-hand side and the true residual stay in float64, see GLS).
@@ -646,8 +439,9 @@ class GLSParameters:
         (the gains of the calibration and those of make_maps' `templates`):
         np.float32 (default, 4 bytes per sample and template, rounded to a
         relative ~6e-8, far below the noise) or np.float64 (exact, 8 bytes).
-    split_gap_s : runs of flagged samples at least this long [s] split the
-        chunk, and their samples are dropped: the noise correlations across
+    split_gap_s : runs of flagged samples (and of samples out of the
+        calibration masks) at least this long [s] split the chunk, and their
+        samples are dropped: the noise correlations across
         the gap are neglected, but long gaps do not slow down the PCG. inf:
         never; 0: every run.
     coarse_nside : two-level preconditioner: the PCG also solves exactly for
@@ -696,8 +490,8 @@ class GLSParameters:
         node: less memory with many ranks per node at large nside, slower,
         and the output maps are read-only). See GLS `full_maps`.
     flag_preconditioner : preconditioner of the unknowns of the flagged
-        samples (flag_method "marginalize", and the samples out of the
-        masks of the calibration): "sine" (default: a DST-I block per long
+        samples (Gaps.unknowns "sample", and the samples out of the masks of
+        the calibration): "sine" (default: a DST-I block per long
         run, the diagonal for the short ones) or "diagonal". See GLS
         `flag_preconditioner`.
     binned_weights : weights of the binned map of the sky model put back in
@@ -713,9 +507,7 @@ class GLSParameters:
 
     chunk_s: float = 3600.0
     pad_s: float = 0.0
-    pad_fill: str = "zeros"
-    pad_iterations: int = 0
-    pad_reduce: float = 0.0
+    gaps: Gaps = field(default_factory=Gaps)
     pol: bool = True
     preconditioner: str = "block"
     min_pol_rcond: float = 1e-2
@@ -723,7 +515,6 @@ class GLSParameters:
     covariance_tol: float = 1e-6
     maxiter: int = 2000
     angle_dtype: type = np.float32
-    flag_method: str | ACTCuts | GapFill = "marginalize"
     split_gap_s: float = 300.0
     fft_dtype: type = np.float64
     coarse_nside: int | None = 0
@@ -735,19 +526,11 @@ class GLSParameters:
     flag_preconditioner: str = "sine"
 
     def __post_init__(self):
-        if not (isinstance(self.pad_iterations, (int, np.integer)) and self.pad_iterations >= 0):
-            raise ValueError(f"GLSParameters.pad_iterations must be an int >= 0, not {self.pad_iterations!r}")
-        flag_inpaint = isinstance(self.flag_method, str) and self.flag_method == "inpaint"
-        if flag_inpaint and self.pad_s > 0 and self.pad_fill != "inpaint":
-            raise ValueError("GLSParameters.flag_method='inpaint' with pad_s > 0 needs pad_fill='inpaint'")
-        if self.pad_iterations and not ((self.pad_fill == "inpaint" and self.pad_s > 0) or flag_inpaint):
-            raise ValueError("GLSParameters.pad_iterations needs pad_fill='inpaint' and pad_s > 0, or flag_method='inpaint'")
-        if not (isinstance(self.pad_reduce, (int, float, np.integer, np.floating)) and (self.pad_reduce == 0 or self.pad_reduce > 1)):
-            raise ValueError(f"GLSParameters.pad_reduce must be 0 or > 1, not {self.pad_reduce!r}")
-        if self.pad_reduce and not self.pad_iterations:
-            raise ValueError("GLSParameters.pad_reduce needs pad_iterations")
-        if self.pad_iterations and self.subpixel_order:
-            raise ValueError("GLSParameters.pad_iterations is not implemented with subpixel_order > 0")
+        if not isinstance(self.gaps, Gaps):
+            raise TypeError(f"GLSParameters.gaps must be a Gaps, not {self.gaps!r}")
+        if not (np.isfinite(self.pad_s) and self.pad_s >= 0):
+            raise ValueError(f"GLSParameters.pad_s must be >= 0, not {self.pad_s!r}")
+        self.gaps._check(self.pad_s, self.subpixel_order)
         if self.flag_preconditioner not in ("diagonal", "sine"):
             raise ValueError(f"GLSParameters.flag_preconditioner must be 'sine' or 'diagonal', not {self.flag_preconditioner!r}")
         if self.full_maps not in ("node", "rank"):
@@ -888,9 +671,9 @@ class CalibrationParameters:
         It is also the mask of the templates that have none (Template.mask),
         so that by default every sample is in all the fits or in none.
         Samples left out of all the active fits (gains and templates) are
-        flagged in the n_iter
-        iterations (with GLSParameters.flag_method; "offset" uses one unknown per run;
-        together with DetectorData.flags), then one more GLS solve makes the
+        marginalized in the n_iter iterations (one unknown per sample,
+        whatever GLSParameters.gaps; runs of at least split_gap_s split the
+        chunks), then one more GLS solve makes the
         maps with all the samples and the final values; samples left out of
         some fits only keep those templates at 0, and the iterations converge
         slower (they are calibrated with the values of the previous
@@ -1192,77 +975,11 @@ def _pixels_and_angles(d, nside, coordinates, nthreads, loc=False):
     return pix, angle, xy if loc else None
 
 
-def _pad(tod, m, fill, weights=None, nfft=None, flags=None, nthreads=1, nfit_max=20000, prior=None, fill_flags=False):
-    """Extend a chunk by m samples on each side so that N^-1, applied with FFTs,
-    does not see the jump between its two ends (the SANEPIC "inpaint").
-
-    "zeros": zero padding. "extrapolate" (SANEPIC's choice, with its bugs fixed):
-    linear fit over the first/last samples, extrapolated into the margins and
-    tapered with a cosine to the chunk mean, so that the two ends join
-    continuously. "inpaint": the margins x are the mean of the noise
-    conditional on the chunk y, x = -[N^-1]_xx^-1 [N^-1]_xy y (the expectation
-    step of the EM algorithm with no signal estimate, m' = 0), with the N^-1 of
-    the GLS: `weights` on the FFT grid of length `nfft` >= tod.size + 2 m, the
-    samples past the margins being zeros as in the PCG. The `flags` samples of
-    the chunk are not conditioned on (missing as well), but left as they are.
-    Solved by the CG of conditional_gap_fill (draw=False). With `prior`, the
-    TOD P m' of a sky estimate m' (like tod), the margins are the mean of the
-    noise conditional on tod - prior (m' != 0, GLSParameters.pad_iterations):
-    they hold the noise alone, the chunk is unchanged. With `fill_flags`
-    (flag_method "inpaint"), the `flags` samples are inpainted as well, in
-    the same CG (from tod - prior with `prior`); m may then be 0.
-    """
-    if fill == "zeros":
-        return np.concatenate([np.zeros(m), tod, np.zeros(m)])
-    if fill == "extrapolate":
-        nfit = min(nfit_max, tod.size)
-        x = np.arange(nfit) - (nfit - 1) / 2
-
-        def fit(seg):
-            a = seg.mean()
-            return a, np.dot(seg - a, x) / np.dot(x, x)
-
-        a_l, b_l = fit(tod[:nfit])
-        a_r, b_r = fit(tod[-nfit:])
-        left = a_l + b_l * (np.arange(-m, 0) - (nfit - 1) / 2)
-        right = a_r + b_r * (np.arange(nfit, nfit + m) - (nfit - 1) / 2)
-        mean = tod.mean()
-        taper = (1 - np.cos(np.pi * np.arange(m) / m)) / 2  # 0 far from the data, -> 1 next to it
-        return np.concatenate([(left - mean) * taper + mean, tod, (right - mean) * taper[::-1] + mean])
-    if fill != "inpaint":
-        raise ValueError(f"Unknown pad_fill {fill!r}: use 'zeros', 'extrapolate' or 'inpaint'")
-    n = tod.size
-    nfft = n + 2 * m if nfft is None else nfft
-    # On the FFT circle, rotated by m as in SANEPIC: the chunk, the right
-    # margin, the zeros past the margins, the left margin. With nfft = n + 2 m
-    # the two margins are one gap, which the preconditioner of the CG sees
-    # whole (~30 % fewer iterations than two gaps).
-    circle = np.zeros(nfft)
-    circle[:n] = tod if prior is None else tod - prior
-    missing = np.zeros(nfft, bool)
-    if flags is not None:
-        missing[:n] = flags
-    missing[n : n + m] = missing[nfft - m :] = True
-    filled, _ = conditional_gap_fill(circle, missing, weights, draw=False, fft_length=nfft, nthreads=nthreads)
-    padded = np.empty(n + 2 * m)
-    padded[:m], padded[m + n :] = filled[nfft - m :], filled[n : n + m]
-    padded[m : m + n] = tod
-    if fill_flags and flags is not None:
-        padded[m : m + n][flags] = filled[:n][flags]
-    return padded
-
-
 def _chunk_bounds(n, ns):
     """Split n samples into chunks of ns; the leftover goes into the last chunk."""
     nchunk = max(1, n // ns)
     starts = np.arange(nchunk) * ns
     return zip(starts, np.append(starts[1:], n))
-
-
-def _flag_runs(f):
-    """(start, stop) of the runs of True in a boolean array."""
-    edges = np.flatnonzero(np.diff(np.concatenate([[False], f, [False]]).astype(np.int8)))
-    return edges[0::2], edges[1::2]
 
 
 def _split_at_gaps(a, b, flags, min_len):
@@ -1274,57 +991,6 @@ def _split_at_gaps(a, b, flags, min_len):
     long = stops - starts >= max(min_len, 1)
     cuts = [a] + [x for s0, s1 in zip(starts[long], stops[long]) for x in (a + s0, a + s1)] + [b]
     return [(lo, hi) for lo, hi in zip(cuts[0::2], cuts[1::2]) if hi > lo]
-
-
-@numba.njit(nogil=True, cache=True)
-def _fill_flagged_runs(tod, flags, starts, stops, white, nfit, out):
-    """Two-pass centered line fits, without Python allocations per glitch."""
-    pos = 0
-    for start, stop in zip(starts, stops):
-        # The windows can contain other gaps: read only the original good TOD.
-        windows = ((max(0, start - nfit), start), (stop, min(tod.size, stop + nfit)))
-        n, sx, sy = 0, 0.0, 0.0
-        for lo, hi in windows:
-            for i in range(lo, hi):
-                if not flags[i]:
-                    n += 1
-                    sx += i - start
-                    sy += tod[i]
-        mx, my = (sx / n, sy / n) if n else (0.0, 0.0)
-        xx, xy = 0.0, 0.0
-        for lo, hi in windows:
-            for i in range(lo, hi):
-                if not flags[i]:
-                    x = i - start - mx
-                    xx += x * x
-                    xy += x * (tod[i] - my)
-        slope = xy / xx if xx > 0 else 0.0
-        rss = 0.0
-        for lo, hi in windows:
-            for i in range(lo, hi):
-                if not flags[i]:
-                    residual = tod[i] - my - slope * (i - start - mx)
-                    rss += residual * residual
-        sigma = np.sqrt(rss / (n - 2)) if n > 2 else 0.0
-        for i in range(start, stop):
-            out[i] = my + slope * (i - start - mx) + sigma * white[pos]
-            pos += 1
-
-
-def _fill_flagged(tod, flags, rng, nfit=20):
-    """SANEPIC gap filling (Patanchon et al. 2008, Sect. 2.2).
-
-    Fit a line to valid samples in the nfit-sample windows on each side of
-    each run, add white noise with rms estimated from the fit residual, and
-    leave good data untouched. This is approximate, not a constrained noise
-    realization. At an edge use the available side; with one neighbor use a
-    constant, with none use zero. Never read flagged TOD, even at other gaps.
-    """
-    out = np.array(tod, dtype=float, copy=True)
-    starts, stops = _flag_runs(flags)
-    white = rng.standard_normal(int(np.sum(stops - starts)))
-    _fill_flagged_runs(tod, flags, starts, stops, white, nfit, out)
-    return out
 
 
 def _monopole_pixel(nside):
@@ -1417,12 +1083,19 @@ def make_maps(data, nside, coordinates="G", params=None, comm=None, nthreads=Non
         if not np.iscomplexobj(x) and not tmpls[k].sum_zero and not tmpls[k].fixed:
             raise ValueError(f"templates[{k!r}].sky as maps needs sum_zero=True: the common part of its amplitudes "
                              "is the map itself (pass alm to fit it)")
-    if params is not None and params.pad_iterations:
+    params = GLSParameters() if params is None else params
+    gaps = params.gaps
+    if gaps.refill_iterations:
         if calibration is not None or sky is not None or tmpls:
-            raise ValueError("GLSParameters.pad_iterations is not implemented with calibration, sky_model or templates")
-        return _make_maps_pad_iterations(data, nside, coordinates, params, comm, nthreads, verbose)
+            raise ValueError("Gaps.refill_iterations is not implemented with calibration, sky_model or templates")
+        return _make_maps_refill(data, nside, coordinates, params, comm, nthreads, verbose)
+    if gaps.unknowns is None and gaps.fill.startswith("conditional") and sky is None:
+        raise ValueError(f"Gaps(unknowns=None, fill={gaps.fill!r}) needs make_maps' sky_model (subtracted before "
+                         "the fill; pass a zero model for noise-only TOD) or refill_iterations")
     if calibration is None and sky is None and not tmpls:
-        return _make_maps(data, nside, coordinates, params, comm, nthreads, verbose)[0]
+        res = _make_maps(data, nside, coordinates, params, comm, nthreads, verbose)[0]
+        res.solve_iterations = [res.iterations]
+        return res
     data = list(data)
     dets = [d for x in data for d in (x.detectors if isinstance(x, DetectorGroup) else [x])]
     alm = [k for k, x in [("sky_model", sky), *((f"templates[{k!r}].sky", b) for k, b in skies.items())]
@@ -1432,7 +1105,7 @@ def make_maps(data, nside, coordinates="G", params=None, comm=None, nthreads=Non
                          "(theta, phi), not pixels (or pass them as maps)")
     if calibration is not None and any(d.dipole is None for d in dets):
         raise ValueError("calibration needs DetectorData.dipole")
-    bw = None if params is None else params.binned_weights
+    bw = params.binned_weights
     if sky is not None and isinstance(bw, dict):  # checked on every rank before the collective GLS
         missing = sorted({str(d.name) for d in dets if d.name not in bw})
         if comm is not None:
@@ -1461,7 +1134,7 @@ def make_maps(data, nside, coordinates="G", params=None, comm=None, nthreads=Non
     n_cal = 0
     n_iter = 1 if calibration is None else calibration.n_iter
     loose = calibration is not None and calibration.tol is not None
-    final_tol = (GLSParameters() if params is None else params).tol
+    final_tol = params.tol
     dg = None  # max |dg| of the previous iteration
     for _ in range(n_iter):
         # CalibrationParameters.tol until the corrections are small, and never in the last iteration:
@@ -1487,13 +1160,14 @@ def make_maps(data, nside, coordinates="G", params=None, comm=None, nthreads=Non
                 _mask_unsolved_pol(fit, res, verbose and (comm is None or comm.rank == 0))
     cov = None
     if template_covariance and amplitudes.index:
-        p = GLSParameters() if params is None else params
+        p = params
         if calibration is not None and calibration.covariance_fixed_gains and fit.no_gains is not None:
             fit.gls.set_templates(*fit.no_gains)  # collective
         cov = {"labels": amplitudes.labels, "matrix": fit.gls.shared_covariance(tol=p.covariance_tol, maxiter=p.maxiter, verbose=verbose)}
     if fit.mask_gain is not None or any(m is not None for m in fit.masks.values()):  # samples may have been left out
         fit.fit, fit.gls, fit.flags0 = False, None, None  # other flags: a new GLS
         res = _make_maps(data, nside, coordinates, params, comm, nthreads, verbose, fit)[0]
+    res.solve_iterations = [res.iterations]
     res.templates = amplitudes.result_templates()
     res.template_covariance = cov
     res.calibration_iterations = None if calibration is None else n_cal
@@ -1502,37 +1176,48 @@ def make_maps(data, nside, coordinates="G", params=None, comm=None, nthreads=Non
     return res
 
 
-def _make_maps_pad_iterations(data, nside, coordinates, params, comm, nthreads, verbose):
-    """make_maps with GLSParameters.pad_iterations: a first solve with the
-    margins (and, with flag_method "inpaint", the runs of flagged samples)
-    inpainted from the TOD (m' = 0) and their offsets fitted, then
-    pad_iterations solves with them inpainted from the TOD minus the
-    previous maps, their offsets fixed to 0, each starting from the previous
-    solution; with pad_reduce, each of these stops after that reduction of
-    its residual, and the last one is the first whose residual after one
-    PCG iteration is <= tol."""
+def _make_maps_refill(data, nside, coordinates, params, comm, nthreads, verbose):
+    """make_maps with Gaps.refill_iterations: a first solve with the
+    conditional fills from the TOD (m' = 0) and their unknowns, then up to
+    refill_iterations solves with them filled from the TOD minus the sky of
+    the previous maps, without unknowns, each starting from the previous
+    solution; with refill_tol, each of these stops at that fraction of its
+    starting residual, and the last one is the first whose residual after
+    one PCG iteration is <= tol, or, after more than 5 refills, is not 2
+    times below that of 5 refills earlier (stagnation)."""
     data = list(data)
-    pad = {"prior": None, "x0": None}
-    res = _make_maps(data, nside, coordinates, params, comm, nthreads, verbose, pad=pad)[0]
-    counts = [res.iterations]
+    gaps = params.gaps
+    res, _, x, info = _make_maps(data, nside, coordinates, params, comm, nthreads, verbose)
+    counts, fills, bb = [res.iterations], [res.fill_iterations], info["bb"]
     root = comm is None or comm.rank == 0
-    for k in range(params.pad_iterations):
-        pad["prior"] = np.where(res.maps == hp.UNSEEN, 0.0, res.maps)
-        new = _make_maps(data, nside, coordinates, params, comm, nthreads, verbose, pad=pad)[0]
+    first = []  # with refill_tol, the residual after one PCG iteration of each refill
+    for k in range(gaps.refill_iterations):
+        prev = np.where(res.maps == hp.UNSEEN, 0.0, res.maps)
+        new, _, x, info = _make_maps(data, nside, coordinates, params, comm, nthreads, verbose,
+                                     refill_maps=prev, x0=x, bb=bb)
         counts.append(new.iterations)
+        fills.append(new.fill_iterations)
         if verbose and root:
             seen = (new.maps != hp.UNSEEN) & (res.maps != hp.UNSEEN)
             change = [np.sqrt(np.mean((a[s] - b[s]) ** 2)) if s.any() else 0.0
                       for a, b, s in zip(new.maps, res.maps, seen)]
-            print(f"pad iteration {k + 1}: {new.iterations} PCG iterations, rms change of the maps "
+            print(f"refill {k + 1}: {new.iterations} PCG iterations, rms change of the maps "
                   + " / ".join(f"{c:.3e}" for c in change))
         res = new
-        if params.pad_reduce and (len(new.residuals) < 2 or new.residuals[1] <= params.tol):
+        if gaps.refill_tol and (len(new.residuals) < 2 or new.residuals[1] <= params.tol):
             if verbose and root:
-                print(f"pad iteration {k + 1}: residual {new.residuals[min(1, len(new.residuals) - 1)]:.3e} "
-                      f"after one PCG iteration <= tol: last one")
+                print(f"refill {k + 1}: residual {new.residuals[min(1, len(new.residuals) - 1)]:.3e} "
+                      f"after one PCG iteration <= tol: the last one")
             break
-    res.pad_iterations = counts
+        if gaps.refill_tol:
+            first.append(new.residuals[1])
+            if len(first) > 5 and first[-1] > first[-6] / 2:  # the same rule as the C++ -Y
+                if verbose and root:
+                    print(f"refill {k + 1}: residual {first[-1]:.3e} after one PCG iteration not 2 times below "
+                          f"that of 5 refills earlier ({first[-6]:.3e}): the last one, not converged")
+                break
+    res.solve_iterations = counts
+    res.fill_iterations = max(fills)
     return res
 
 
@@ -1867,43 +1552,14 @@ def _sample_batch(fields, dets, nside, coordinates, nthreads):
     return out
 
 
-def _conditional_tod(tod, gls, npix, common_modes, fill, rng, nthreads):
-    """Fill noise residuals with the same precision as GLS, one group at a time;
-    returns the largest number of CG iterations on this rank.
-
-    Padding has no observations and must be sampled, not conditioned upon.
-    Unpadded chunks retain compact synthetic values instead of full TOD copies.
-    """
-    grouped = {k for ks, _, _ in common_modes for k in ks}
-    groups = list(common_modes) + [([k], None, None) for k in range(len(tod)) if k not in grouped]
-    iterations = 0
-    for ks, coupling, mode_psd in groups:
-        masks = [(gls.ip[k] < 0) | (gls.ip[k] >= npix) for k in ks]
-        if not any(mask.any() for mask in masks):
-            continue
-        filled, info = conditional_gap_fill(
-            np.stack([np.asarray(tod[k], dtype=float) for k in ks]), np.stack(masks),
-            np.stack([gls.weights[k] for k in ks]), fft_length=gls._nfft[ks[0]],
-            coupling=coupling, mode_psd=mode_psd, draw=fill.mode == "constrained",
-            rng=rng, tol=fill.tol, maxiter=fill.maxiter, nthreads=nthreads, preconditioner=fill.preconditioner,
-        )
-        iterations = max(iterations, info["iterations"])
-        for i, (k, mask) in enumerate(zip(ks, masks)):
-            if np.any(gls.ip[k] >= npix):  # padded data already occupies a full copy
-                tod[k] = filled[i].copy()
-            elif mask.any():
-                tod[k] = _GapFilledTOD(tod[k], mask, filled[i, mask])
-        del filled
-    return iterations
-
-
 @dataclass
 class _DetectorTOD:
     """The TOD of one DetectorData for the GLS, from _ChunkBuilder._detector_tod."""
 
     tod: np.ndarray  # calibrated, minus the known part of the model
-    flags: np.ndarray | None  # with the samples out of every fit
+    flags: np.ndarray | None  # DetectorData.flags
     sky: np.ndarray | None  # TOD of the sky model (put back in the maps)
+    masked: np.ndarray | None = None  # the samples out of every fit (one unknown each)
     gain: np.ndarray | None = None  # template of the gains (T dg)
     gain_labels: np.ndarray | None = None
     templates: dict = field(default_factory=dict)  # name -> TOD of the fitted templates
@@ -1919,16 +1575,16 @@ class _ChunkBuilder:
     given to make_maps (groups expanded), which picks their gains, amplitudes
     per period, cached sky model TODs and batched samples."""
 
-    def __init__(self, nside, coordinates, params, comm, nthreads, fit, prior=None):
+    def __init__(self, nside, coordinates, params, comm, nthreads, fit, refill_maps=None):
         self.nside, self.coordinates, self.params, self.nthreads, self.fit = nside, coordinates, params, nthreads, fit
-        # pad_iterations: the maps m' of the previous solve ((npol, npix), 0 where unseen); the margins are
-        # then inpainted from the TOD minus P m' and have no unknowns (their offsets are fixed to 0)
-        self.prior = prior
+        self.gaps = params.gaps
+        # the refills (Gaps.refill_iterations): the maps m' of the previous solve ((npol, npix), 0 where
+        # unseen), the conditional means filled from the TOD minus P m', without unknowns
+        self.refill_maps = refill_maps
+        self.refilling = refill_maps is not None
         self.reuse = fit is not None and fit.fit and fit.gls is not None
-        self.method = _flag_treatment(params.flag_method, fit)
         self.npix = 12 * nside * nside
         self.rank, self.size = (0, 1) if comm is None else (comm.rank, comm.size)
-        self.flag_rng = np.random.default_rng(np.random.SeedSequence([self.method._seed, self.rank]))
         self.dtype = params.angle_dtype
         self.npol = 3 if params.pol else 1
         self.model = None if fit is None else _TODModel.from_fit(fit, nthreads)  # with the current estimates
@@ -1940,8 +1596,9 @@ class _ChunkBuilder:
         if fit is not None:  # labels of the local amplitudes from 0
             fit.amplitudes.start_pass(fit.fit)
         self.common_modes = []
+        self.fill_iterations = None  # the largest number of CG iterations of the conditional fills
         # first pass only, one entry per chunk
-        self.pix, self.a2, self.gamma, self.w, self.nfft, self.fs = [], [], [], [], [], []
+        self.pix, self.a2, self.gamma, self.w, self.nfft, self.polys = [], [], [], [], [], []
         self.gx, self.gy = [], []  # offsets from the pixel centers (subpixel_order >= 1)
         self.weights = {}  # chunks with the same length and noise share one array
         self.n_virtual = 0  # padding margins on this rank; labels are unique across ranks
@@ -1976,22 +1633,40 @@ class _ChunkBuilder:
     def add_item(self, j, d):
         """The chunks of a DetectorData or a DetectorGroup with its first DetectorData at j."""
         if not isinstance(d, DetectorGroup):
-            self.add(d, j)
+            _, fills = self.add(d, j)
+            self._fill([([f], None) for f in fills if f is not None])
             return
         # a group: chunks at the same times, not split at gaps (that would break
-        # the alignment); one common_modes entry per chunk of time
-        idx = [self.add(x, j + i, split=False) for i, x in enumerate(d.detectors)]
-        if self.reuse and not self.method._conditional:
+        # the alignment); one common_modes entry per chunk of time, and their
+        # conditional fills together
+        added = [self.add(x, j + i, split=False) for i, x in enumerate(d.detectors)]
+        if self.reuse and not self.gaps._conditional:
             return
         fs = d.detectors[0].sampling_rate_hz
         U = np.array([mode.coupling for mode in d.modes], dtype=float).T  # (ndet, r)
-        for chunks in zip(*idx):
+        tasks = []
+        for chunks, fills in zip(zip(*(idx for idx, _ in added)), zip(*(f for _, f in added))):
             nfft = self.fit.gls._nfft[chunks[0]] if self.reuse else self.nfft[chunks[0]]
             lam = np.array([1 / np.maximum(w, w.max() * 1e-12) for w in (mode.noise.weights(nfft, fs) for mode in d.modes)])
-            self.common_modes.append((list(chunks), U, lam))
+            if not self.reuse:
+                self.common_modes.append((list(chunks), U, lam))
+            if fills[0] is not None:
+                tasks.append((list(fills), (U, lam)))
+        self._fill(tasks)
+
+    def _fill(self, tasks):
+        """Run the conditional fills `tasks` (see gaps._run_fills) and put their chunks in the TOD."""
+        if not tasks:
+            return
+        with self.timings.phase("conditional fills"):
+            done, iterations = _run_fills(tasks, self.gaps, self.nthreads)
+        for k, entry in done:
+            self.tod[k] = entry
+        self.fill_iterations = max(iterations, self.fill_iterations or 0)
 
     def add(self, d, j, split=True):
-        """The chunks of DetectorData d, at position j; returns their indices."""
+        """The chunks of DetectorData d, at position j: returns their indices
+        and their conditional fills (a _Fill or None each, to run)."""
         fit, params = self.fit, self.params
         sample = fit is not None and (fit.cache is None or j not in fit.cache)
         batch = self.presampled.pop(j, None)  # from _sample_batch (GLSParameters.sample_batch > 1)
@@ -2014,17 +1689,18 @@ class _ChunkBuilder:
                    else self._detector_tod(d, j, pix, angle, loc, offsets, sample, sampled))
         gap = params.split_gap_s * d.sampling_rate_hz if split else np.inf
         chunks = _chunk_bounds(len(d.tod), max(1, int(round(params.chunk_s * d.sampling_rate_hz))))
-        pieces = [piece for c in chunks for piece in _split_at_gaps(*c, det.flags, gap)]
+        out = det.flags if det.masked is None else det.masked if det.flags is None else det.flags | det.masked
+        pieces = [piece for c in chunks for piece in _split_at_gaps(*c, out, gap)]
         first = len(self.tod)
         prior_tod = None
-        if self.prior is not None:
+        if self.refilling:
             with self.timings.phase("TOD model"):
-                prior_tod = _project_maps(self.prior, pix, angle, d.pol_efficiency, self.nthreads)
+                prior_tod = _project_maps(self.refill_maps, pix, angle, d.pol_efficiency, self.nthreads)
         with self.timings.phase("chunks"):
-            self._add_tod(d, det, pieces, prior_tod)
+            fills = self._add_tod(d, det, pieces, prior_tod, joint=not split)
             if not self.reuse:  # the GLS has pixels, angles and weights already
-                self._add_layout(d, det.flags, pix, angle, offsets, pieces)
-        return list(range(first, len(self.tod)))
+                self._add_layout(d, det, pix, angle, offsets, pieces)
+        return list(range(first, len(self.tod))), fills
 
     def _detector_tod(self, d, j, pix, angle, loc, offsets, sample, sampled):
         """d = g (P m + D + S + F + sum_k a_k B_k) + n (F: the fixed templates), linearized around the
@@ -2056,7 +1732,7 @@ class _ChunkBuilder:
                     if offsets is not None:  # fit.residual is in the GLS form, as _subpixel_tod
                         _axpy(det.gain, 1.0, _subpixel_tod(fit.residual[self.npol:], pix, *offsets))
         det.tod = model.calibrated(d, known, gain)
-        # masks: samples out of every active fit are flagged; out of some, their templates are 0
+        # masks: samples out of every active fit are masked (one unknown each); out of some, their templates are 0
         active = [(det.gain, fit.mask_gain)] if det.gain is not None else []
         active += [(t, fit.masks[k]) for k, t in ttod.items()] if fit.fit else []
         if any(mk is not None for _, mk in active):
@@ -2069,16 +1745,18 @@ class _ChunkBuilder:
                 if mk is not None and (drop is None or len(out) > 1):
                     t[out[id(mk)] if drop is None else out[id(mk)] & ~drop] = 0.0
             if drop is not None:
-                det.flags = drop if det.flags is None else det.flags | drop
+                det.masked = drop
         return det
 
-    def _add_tod(self, d, det, pieces, prior_tod=None):
+    def _add_tod(self, d, det, pieces, prior_tod=None, joint=False):
         """The TOD, templates and sky model TOD of the chunks `pieces` of d
-        (every pass); `prior_tod`: P m' of the previous maps (pad_iterations)."""
-        fit, params = self.fit, self.params
+        (every pass); returns their conditional fills (a _Fill or None each),
+        whose chunks are completed when they run. `prior_tod`: P m' of the
+        previous maps (refills); `joint`: d is in a DetectorGroup."""
+        fit, params, gaps = self.fit, self.params, self.gaps
         m = int(round(params.pad_s * d.sampling_rate_hz))
         dt = params.template_dtype
-        jobs = []  # the inpaintings, one per chunk, run in parallel at the end
+        fills = []
         for a, b in pieces:
             k = len(self.tod)
             tod = det.tod[a:b]  # a view: the TOD is not copied
@@ -2104,38 +1782,25 @@ class _ChunkBuilder:
                         self.shared.append((k, values, np.array([i for _, i in cols])))
                 if fit.sky is not None:  # the templates are not put back
                     self.model_tod.append(_padded(det.sky, a, b, m, np.float64))
-            flagged = None if det.flags is None else det.flags[a:b]
-            missing = None  # the samples the inpainting of the margins is not conditioned on
-            inpaint_flags = isinstance(self.method, _Inpaint)  # and they are inpainted too
-            if flagged is not None and flagged.any():
-                if self.method._local_fill:
-                    filled = _fill_flagged(tod, flagged, self.flag_rng)
-                    tod = filled if m else _GapFilledTOD(tod, flagged, filled[flagged])
-                    del filled
-                elif m or inpaint_flags:  # the padding must not use flagged TOD
-                    tod = np.where(flagged, tod[~flagged].mean() if not flagged.all() else 0.0, tod)
-                    missing = flagged
-            if (m and params.pad_fill == "inpaint") or (inpaint_flags and missing is not None):
-                nfft = fast_fft_length(b - a + 2 * m)  # the FFT grid and N^-1 of the chunk in the GLS
+            nfft = weights = None
+            if gaps._conditional:  # the FFT grid and N^-1 of the chunk in the GLS
+                nfft = fast_fft_length(b - a + 2 * m)
                 key = (nfft, d.sampling_rate_hz, d.noise)
                 if key not in self.weights:
                     self.weights[key] = d.noise.weights(nfft, d.sampling_rate_hz)
-                jobs.append((len(self.tod), (tod, m, "inpaint", self.weights[key], nfft, missing, 1),
-                             dict(prior=None if prior_tod is None else prior_tod[a:b], fill_flags=inpaint_flags)))
-                self.tod.append(None)
-            elif m == 0:
-                self.tod.append(tod)
-            else:
-                self.tod.append(_pad(tod, m, params.pad_fill))
+                weights = self.weights[key]
+            # a random stream per chunk: the same fills whatever the order of the chunks and the passes
+            rng = np.random.default_rng([gaps.seed, self.rank, k]) if gaps._random else None
+            entry, f = _chunk_fill(gaps, k, tod, None if det.flags is None else det.flags[a:b],
+                                   None if det.masked is None else det.masked[a:b], m, rng=rng,
+                                   prior=None if prior_tod is None else prior_tod[a:b], nfft=nfft, weights=weights,
+                                   joint=joint)
+            self.tod.append(entry)
+            fills.append(f)
             self.names.append(d.name)  # for binned_weights by name
-        if jobs:  # one CG per chunk, the chunks over the threads (ducc0 and numpy release the GIL)
-            with self.timings.phase("padding inpainting"):
-                with ThreadPoolExecutor(max_workers=max(1, self.nthreads)) as pool:
-                    done = pool.map(lambda job: (job[0], _pad(*job[1], **job[2])), jobs)
-                    for k, padded in done:
-                        self.tod[k] = padded
+        return fills
 
-    def _add_layout(self, d, flags, pix, angle, offsets, pieces):
+    def _add_layout(self, d, det, pix, angle, offsets, pieces):
         """The pixels, angles, noise weights and offsets of the chunks `pieces` of d (first pass)."""
         params, dtype = self.params, self.dtype
         fs = d.sampling_rate_hz
@@ -2148,7 +1813,6 @@ class _ChunkBuilder:
                 self.weights[key] = d.noise.weights(nfft, fs)
             self.w.append(self.weights[key])
             self.nfft.append(nfft)
-            self.fs.append(fs)
             # 2a computed in float64, then stored as `dtype`; the margins of a
             # padded chunk carry no polarization (gamma = 0: intensity-only
             # virtual pixels), so only padded chunks need gamma per sample
@@ -2165,38 +1829,38 @@ class _ChunkBuilder:
             if offsets is not None:
                 self.gx.append(_padded(offsets[0], a, b, m, dtype))
                 self.gy.append(_padded(offsets[1], a, b, m, dtype))
-            p = pix[a:b].astype(np.int32)
-            flagged = None if flags is None else flags[a:b]
-            if flagged is not None and flagged.any():
-                if self.prior is not None and isinstance(self.method, _Inpaint):
-                    p[flagged] = EXCLUDED  # pad_iterations: the runs inpainted from tod - P m', no unknowns
-                else:
-                    p[flagged] = self.method._labels(flagged)
-            if m == 0:
-                self.pix.append(p)
-            elif self.prior is not None:  # the offsets of the margins fixed to 0: no unknowns
-                self.pix.append(np.concatenate([np.full(m, EXCLUDED, np.int32), p, np.full(m, EXCLUDED, np.int32)]))
-            else:
+            virtual = None  # the labels of the offsets of the margins (unique across ranks), or no unknowns
+            if m and self.gaps._margin_offsets(self.refilling):
                 left = self.npix + 2 * (self.n_virtual * self.size + self.rank)
                 self.n_virtual += 1
-                self.pix.append(np.concatenate([np.full(m, left, np.int32), p, np.full(m, left + 1, np.int32)]))
+                virtual = (left, left + 1)
+            p, runs = _chunk_labels(self.gaps, pix[a:b].astype(np.int32), None if det.flags is None else det.flags[a:b],
+                                    None if det.masked is None else det.masked[a:b], m, fs, self.refilling, virtual)
+            self.pix.append(p)
+            self.polys.append(runs)
 
 
-def _make_maps(data, nside, coordinates, params, comm, nthreads, verbose, fit=None, pad=None):
+def _make_maps(data, nside, coordinates, params, comm, nthreads, verbose, fit=None, refill_maps=None, x0=None, bb=None):
     """make_maps with the current estimates in `fit` (a _Fit, or None), which
-    are updated; returns (MapResult, GLS). In the calibration iterations after
-    the first, the GLS of the first one is reused (same pixels, flags and
-    chunks): only the TOD and the templates are built."""
-    params = GLSParameters() if params is None else params
+    are updated; returns (MapResult, GLS, solution, info of GLS.solve). In the
+    calibration iterations after the first, the GLS of the first one is
+    reused (same pixels, flags and chunks): only the TOD and the templates
+    are built. A refill (Gaps.refill_iterations): `refill_maps`, the maps m'
+    of the previous solve; `x0`, its solution; `bb`, the norm(b)^2 of the
+    first solve."""
     settings = params._gls_settings(nside)
     nthreads = resolve_nthreads(nthreads)
-    npix = 12 * nside * nside
     npol = 3 if params.pol else 1
     t0 = time.perf_counter()  # the time of each step, with verbose
-    chunks = _ChunkBuilder(nside, coordinates, params, comm, nthreads, fit, None if pad is None else pad.get("prior"))
+    chunks = _ChunkBuilder(nside, coordinates, params, comm, nthreads, fit, refill_maps)
     for j, d in chunks.items(data):  # one detector (or group) at a time: only its pointings are in memory (but a batch)
         chunks.add_item(j, d)
-    reuse, conditional, cal = chunks.reuse, chunks.method._conditional, chunks.cal
+    reuse, cal = chunks.reuse, chunks.cal
+    fill_iterations = None
+    if params.gaps._conditional:
+        fill_iterations = chunks.fill_iterations or 0
+        if comm is not None:
+            fill_iterations = max(comm.allgather(fill_iterations))
     templates, shared, gain_ids = chunks.templates, chunks.shared, chunks.gain_ids
     tod_c, model_c, common_modes = chunks.tod, chunks.model_tod, chunks.common_modes
 
@@ -2226,36 +1890,26 @@ def _make_maps(data, nside, coordinates, params, comm, nthreads, verbose, fit=No
             shared_prior=shared_prior,
             shared_groups=fit.amplitudes.groups if fit is not None and fit.fit else None,
             offsets=(chunks.gx, chunks.gy) if params.subpixel_order else None,
+            polynomials=chunks.polys if any(r is not None for r in chunks.polys) else None,
             **settings,
-            **chunks.method._gls_args(chunks.fs),
         )
         if fit is not None and fit.fit:
             fit.gls = gls
-    chunks.pix = chunks.a2 = chunks.gamma = chunks.gx = chunks.gy = None
-    gap_iterations = None
-    if conditional:
-        gap_iterations = _conditional_tod(tod_c, gls, npix, common_modes, chunks.method, chunks.flag_rng, nthreads)
-        if comm is not None:
-            gap_iterations = max(comm.allgather(gap_iterations))
-    # warm start from the previous calibration iteration (if the pixels are the same)
-    x0 = None if fit is None or fit.x0 is None or fit.x0.shape != (gls.ncomp, gls.nobs) else fit.x0
-    if pad is not None and pad.get("x0") is not None:  # pad_iterations: the previous solution, without the
-        prev = pad["x0"]  # virtual pixels of the margins (labels >= npix), now without unknowns
-        if prev.shape[0] == gls.ncomp and prev.shape[1] >= gls.nobs:
-            x0 = np.ascontiguousarray(prev[:, : gls.nobs])
+    chunks.pix = chunks.a2 = chunks.gamma = chunks.gx = chunks.gy = chunks.polys = None
+    if x0 is not None:  # a refill: the previous solution, without the offsets of the margins (labels >= npix),
+        # now without unknowns
+        x0 = np.ascontiguousarray(x0[:, : gls.nobs]) if x0.shape[0] == gls.ncomp and x0.shape[1] >= gls.nobs else None
+    elif fit is not None and fit.x0 is not None and fit.x0.shape == (gls.ncomp, gls.nobs):
+        x0 = fit.x0  # warm start from the previous calibration iteration (if the pixels are the same)
     t2 = time.perf_counter()
     # a looser tolerance in the first calibration iterations (CalibrationParameters.tol), not in the final maps
     tol = fit.tol if fit is not None and fit.fit and fit.tol is not None else params.tol
     # and of the flagged samples, with the same GLS (same flags)
     flags0 = fit.flags0 if reuse and fit is not None and fit.fit else None
-    reduce = 0.0 if pad is None or pad.get("prior") is None else params.pad_reduce  # not the first solve
-    m, info = gls.solve(tod_c, x0=x0, tol=tol, maxiter=params.maxiter, verbose=verbose, flags0=flags0, reduce=reduce,
-                        bb=None if pad is None else pad.get("bb"))
-    if pad is not None and pad.get("bb") is None:
-        pad["bb"] = info["bb"]  # the global iterations: residuals relative to the first solve (SANEPIC's var00)
+    rtol = params.gaps.refill_tol if refill_maps is not None else None  # the refills only
+    m, info = gls.solve(tod_c, x0=x0, tol=tol, maxiter=params.maxiter, verbose=verbose, flags0=flags0, rtol=rtol, bb=bb)
     t3 = time.perf_counter()
-    if pad is not None:
-        pad["x0"] = m
+    solution = m
     if fit is not None:
         fit.x0 = m
         fit.flags0 = info["flags"] if fit.fit and fit.gls is gls else None
@@ -2275,8 +1929,8 @@ def _make_maps(data, nside, coordinates, params, comm, nthreads, verbose, fit=No
     gls._freeze(full)  # before the views: they inherit read-only
     maps, gradient, hessian = _subpixel_result(full, npol, params.subpixel_order, nside, nthreads, write=False)
     if verbose and chunks.rank == 0:
-        setup = f"GLS setup + conditional fill ({gap_iterations} CG iterations at most)" if conditional else "GLS setup"
-        steps = [("TOD and templates", t1 - t0, chunks.timings), (setup, t2 - t1, gls.timings),
+        tods = "TOD and templates" if fill_iterations is None else f"TOD, templates and fills ({fill_iterations} CG iterations at most)"
+        steps = [(tods, t1 - t0, chunks.timings), ("GLS setup", t2 - t1, gls.timings),
                  (f"PCG ({info['iterations']} iterations)", t3 - t2, gls.pcg_timings),
                  ("maps", time.perf_counter() - t3, None)]
         lines = [f"timings (phases of rank 0; full maps per {gls.full_maps_info}):", *_timing_table(steps)]
@@ -2290,10 +1944,10 @@ def _make_maps(data, nside, coordinates, params, comm, nthreads, verbose, fit=No
         converged=info["converged"],
         residuals=info["residuals"],
         gains=None if fit is None else fit.amplitudes.gains,
-        gap_fill_iterations=gap_iterations,
+        fill_iterations=fill_iterations,
         gradient=gradient,
         hessian=hessian,
-    ), gls
+    ), gls, solution, info
 
 
 def _padded(x, a, b, m, dtype):

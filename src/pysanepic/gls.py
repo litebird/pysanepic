@@ -28,11 +28,10 @@ import numpy as np
 
 from .node import abort_on_error, node_of
 
-# Pixel label of a sample with no unknown at all: its row of P (and of the
-# templates) is zero, but its TOD is used, unlike a flagged sample. E.g. the
-# padding margins of a chunk whose offsets are fixed (make_maps with
-# GLSParameters.pad_iterations).
-EXCLUDED = np.iinfo(np.int32).min
+# Pixel label of a sample with no unknown at all: its rows of P and of the
+# templates are zero, but its TOD is used as data, e.g. a filled gap
+# (make_maps' Gaps(unknowns=None), or the refills of Gaps.refill_iterations).
+NO_UNKNOWNS = np.iinfo(np.int32).min
 
 
 def resolve_nthreads(nthreads=None):
@@ -176,38 +175,6 @@ def fast_fft_length(n):
     while m % 2:
         m = ducc0.fft.good_size(m + 1, True)
     return m
-
-
-def _validate_act_ncoeff(rule):
-    if rule is not None and not callable(rule):
-        if isinstance(rule, (bool, np.bool_)) or not isinstance(rule, (int, np.integer)) or rule < 1:
-            raise ValueError("act_ncoeff must be None, a positive integer, or a callable (lengths, fs) -> counts")
-
-
-def _act_ncoeff(lengths, fs, rule=None):
-    """Coefficient counts of Naess et al. (2025), Sect. 3.3.3.
-
-    Durations are length / fs; nearest-integer ties round upward. Never use
-    more parameters than samples (a full-rank gap is represented as identity).
-    rule=None retains the ACT thresholds, an integer fixes the count, and
-    a callable takes (lengths array, sampling rate) and returns integer counts.
-    """
-    _validate_act_ncoeff(rule)
-    lengths = np.asarray(lengths, dtype=np.int64)
-    if rule is None:
-        # Cap in floating point before casting, also at tiny sampling rates.
-        with np.errstate(over="ignore"):
-            counts = np.floor(np.minimum(5.5 + lengths / fs / 4.0, lengths)).astype(np.int64)
-        counts = np.select([lengths <= 1, lengths <= 3, lengths <= 6, lengths <= 20], [1, 2, 3, 4], default=counts)
-    elif callable(rule):
-        counts = np.asarray(rule(lengths, float(fs)))
-        if counts.dtype.kind not in "iu" or np.any(counts < 1):
-            raise ValueError("act_ncoeff callable must return positive integer counts")
-        if counts.ndim and counts.shape != lengths.shape:
-            raise ValueError("act_ncoeff callable must return a scalar or one count per gap")
-    else:
-        counts = min(int(rule), int(lengths.max(initial=1)))
-    return np.minimum(counts, lengths).astype(np.int64)
 
 
 @numba.njit(cache=True)
@@ -1314,16 +1281,17 @@ class GLS:
         Pixel index of each sample, pix < 2^31 (e.g. HEALPix). Maps have
         max(pix) + 1 pixels; pixels without hits are not solved. Used without
         copies if int32 (chunks with flagged samples are copied, see
-        overwrite_pix). pix = EXCLUDED (the int32 minimum) marks samples
-        without unknowns whose TOD is used (zero rows of P, e.g. padding with
-        fixed offsets). Other pix < 0 mark
-        flagged samples: by default their TOD is not used (taken as 0; see
-        use_flagged_tod).
-        Samples of a chunk with the same negative value share an
-        intensity unknown, local to this rank and discarded: one value per
-        sample is the exact GLS without them (marginalization), one per
-        contiguous run fits an offset to it. With flag_method="fill",
-        instead they have no unknowns and their gap-filled TOD is used.
+        overwrite_pix). pix = NO_UNKNOWNS (the int32 minimum) marks samples
+        without unknowns whose TOD is used as data (zero rows of P and of the
+        templates, e.g. filled gaps). Other pix < 0 mark samples with
+        unknowns of their own instead of pixels ("flag unknowns", local to
+        this rank and discarded): samples of a chunk with the same negative
+        value share an intensity unknown, so one value per sample is the
+        exact GLS without them (marginalization) and one per contiguous run
+        fits an offset to its TOD; the runs of `polynomials` have the
+        coefficients of a polynomial instead. The TOD of every sample is
+        used: set it (e.g. to 0) where it should not count, as make_maps
+        does.
     psi : float array(s) like `pix`, or None
         Polarization angle of each sample. None for intensity only.
     weights : float array (nchunk, ns//2+1), or list like `pix`
@@ -1369,10 +1337,10 @@ class GLS:
         "rank". With MPI the map read by P is shared by the ranks of a node
         in every mode.
     flag_preconditioner : "sine" (default) or "diagonal"
-        Preconditioner of the unknowns of the flagged samples (flag_method
-        "marginalize"): for each run of more than 32 samples with one
+        Preconditioner of the flag unknowns (negative `pix`, outside
+        `polynomials`): for each run of more than 32 samples with one
         unknown each, used by no other sample of the chunk, the inverse of its block of N^-1 approximated with the
-        DST-I (the "sine" preconditioner of gapfill; runs of the same length
+        DST-I (the "sine" preconditioner of conditional_gap_fill; runs of the same length
         transformed together; shorter runs keep the diagonal), or the
         inverse diagonal of N^-1 for every unknown. The sine pays when the
         runs are long against the 1/f knee period: in the e2e calibration
@@ -1500,36 +1468,18 @@ class GLS:
     overwrite_pix : bool
         Relabel the flagged samples in the int32 `pix` arrays in place instead
         of copying the chunks that have them (make_maps does, as it owns them).
-    flag_method : "marginalize" (default), "act" or "fill"
-        With "act", each contiguous run of negative pixels is represented by
-        local Legendre coefficients following Naess et al. (2025), Sect.
-        3.3.3, instead of one unknown per sample. Flagged TOD is set to zero,
-        with no random filling; original flagged values are never used.
-        With "fill", negative pixels have no parameters: their rows of P
-        and of the templates are zero. solve()/rhs() retain their TOD, which
-        must already be finite gap-filled data. The normal matrix is the sky
-        block of the extended system, without the marginalization correction
-        (Patanchon et al. 2008, Sect. 3.6). make_maps fills these gaps itself
-        (GLSParameters.flag_method=GapFill(...)).
-    flag_sampling_rate_hz : scalar or one value per chunk
-        Required with flag_method="act" to convert gap lengths to seconds.
-    use_flagged_tod : with flag_method="marginalize", keep the TOD of the
-        samples with flag unknowns instead of taking it as 0 (it must then
-        be finite): with one unknown per run, an offset fitted to the given
-        TOD, e.g. inpainted (make_maps' flag_method "inpaint", SANEPIC -G).
-    act_ncoeff : None, positive int, or callable
-        Override ACT's coefficient count: None keeps the paper's rule, an
-        integer fixes the count per gap (1: offsets), a callable takes the
-        array of gap lengths in samples and the chunk sampling rate in Hz,
-        and returns a positive integer scalar or array of matching shape.
-        Counts are capped at each gap length; degree is count minus one.
-        High orders use discrete orthonormal polynomials spanning the same
-        space, instead of ill-conditioned sampled Legendre columns. Full
-        counts use identity. No dense basis is stored in either case.
+    polynomials : None, or one entry per chunk: None or an int array (r, 3)
+        of runs (start, stop, ncoeff) of samples with negative `pix`, each
+        represented by the ncoeff coefficients of a polynomial (1 <= ncoeff
+        <= stop - start; 1: an offset) instead of their own labels: the
+        compressed cut model of Naess et al. (2025), Sect. 3.3.3. High orders
+        use discrete orthonormal polynomials spanning the same space, instead
+        of ill-conditioned sampled Legendre columns; no dense basis is stored.
+        make_maps passes them for Gaps(unknowns=Polynomial(...)).
     """
 
     @abort_on_error
-    def __init__(self, pix, psi, weights, pol_efficiency=None, min_pol_hits=4, min_pol_rcond=1e-2, preconditioner="block", comm=None, nthreads=None, angle_dtype=np.float32, pol_angles=None, overwrite_pix=False, fft_lengths=None, fft_dtype=np.float64, common_modes=None, coarse=None, templates=None, shared_templates=None, shared_groups=None, template_dtype=np.float32, flag_method="marginalize", flag_sampling_rate_hz=None, act_ncoeff=None, use_flagged_tod=False, prior=None, shared_prior=None, offsets=None, min_grad_hits=8, min_grad_rcond=1e-2, subpixel_order=None, min_hess_hits=20, min_hess_rcond=1e-2, full_maps="rank", flag_preconditioner="sine"):
+    def __init__(self, pix, psi, weights, pol_efficiency=None, min_pol_hits=4, min_pol_rcond=1e-2, preconditioner="block", comm=None, nthreads=None, angle_dtype=np.float32, pol_angles=None, overwrite_pix=False, fft_lengths=None, fft_dtype=np.float64, common_modes=None, coarse=None, templates=None, shared_templates=None, shared_groups=None, template_dtype=np.float32, polynomials=None, prior=None, shared_prior=None, offsets=None, min_grad_hits=8, min_grad_rcond=1e-2, subpixel_order=None, min_hess_hits=20, min_hess_rcond=1e-2, full_maps="rank", flag_preconditioner="sine"):
         self.comm = comm
         if flag_preconditioner not in ("diagonal", "sine"):
             raise ValueError(f"GLS.flag_preconditioner must be 'sine' or 'diagonal', not {flag_preconditioner!r}")
@@ -1538,12 +1488,6 @@ class GLS:
         self.timings = tm = _Timings()  # seconds of the phases of the setup (see _Timings)
         self.pcg_timings = _Timings()  # of the last solve
         self._tm = tm  # where the phases go now (_NodeSum: the setup or the solve)
-        if flag_method not in ("marginalize", "act", "fill"):
-            raise ValueError("GLS.flag_method must be 'marginalize', 'act' or 'fill' (offsets use repeated negative pixel labels)")
-        self._filled_flags = flag_method == "fill"
-        if use_flagged_tod and flag_method != "marginalize":
-            raise ValueError("GLS.use_flagged_tod needs flag_method='marginalize'")
-        self._use_flagged_tod = bool(use_flagged_tod)
         self.nthreads = resolve_nthreads(nthreads)
         self.ip = []
         for p in _chunks(pix):
@@ -1551,15 +1495,8 @@ class GLS:
                 raise ValueError("pixel indices must be < 2^31")
             self.ip.append(np.ascontiguousarray(p, dtype=np.int32))
         self.weights = _chunks(weights)
-        if flag_method != "act" and (act_ncoeff is not None or flag_sampling_rate_hz is not None):
-            raise ValueError("act_ncoeff and flag_sampling_rate_hz require flag_method='act'")
-        if flag_method == "act":
-            _validate_act_ncoeff(act_ncoeff)
-            if flag_sampling_rate_hz is None:
-                raise ValueError("flag_sampling_rate_hz is required for ACT cuts")
-            rates = np.broadcast_to(np.asarray(flag_sampling_rate_hz, dtype=float), (len(self.ip),))
-            if np.any(~np.isfinite(rates)) or np.any(rates <= 0):
-                raise ValueError("flag_sampling_rate_hz must be finite and positive")
+        if polynomials is not None and len(polynomials) != len(self.ip):
+            raise ValueError(f"GLS.polynomials needs one entry per chunk ({len(self.ip)}), not {len(polynomials)}")
         if fft_dtype not in (np.float32, np.float64):
             raise ValueError("fft_dtype must be np.float32 or np.float64")
         self._single = fft_dtype == np.float32
@@ -1600,38 +1537,44 @@ class GLS:
         sine_runs = []  # (chunk, first unknown, length) of the long runs, flag_preconditioner="sine"
         self._cuts = [np.empty((0, 4), np.int64) for _ in self.ip]
         for k, p in enumerate(self.ip):
-            if self._filled_flags:
-                continue  # negative labels remain excluded, without PCG state
-            neg = (p < 0) & (p != EXCLUDED)  # EXCLUDED: no unknown, not a flag
+            neg = (p < 0) & (p != NO_UNKNOWNS)  # NO_UNKNOWNS: no unknown at all
+            runs = None if polynomials is None or polynomials[k] is None else np.asarray(polynomials[k], np.int64).reshape(-1, 3)
+            if not neg.any():
+                if runs is not None and runs.size:
+                    raise ValueError(f"GLS.polynomials: chunk {k} has runs but no samples with negative pix")
+                continue
+            if not (overwrite_pix and p.flags.writeable):
+                p = p.copy()
+            if runs is not None and runs.size:
+                starts, stops, counts = runs.T
+                lengths = stops - starts
+                if (np.any(starts < 0) or np.any(stops > p.size) or np.any(lengths < 1) or np.any(starts[1:] < stops[:-1])
+                        or np.any(counts < 1) or np.any(counts > lengths)):
+                    raise ValueError(f"GLS.polynomials: chunk {k} needs ordered, disjoint runs within the chunk with "
+                                     "1 <= ncoeff <= stop - start")
+                inside = np.zeros(p.size, bool)
+                for a, b in zip(starts, stops):
+                    inside[a:b] = True
+                if not np.all(neg[inside]):
+                    raise ValueError(f"GLS.polynomials: the runs of chunk {k} must have negative pix (not NO_UNKNOWNS)")
+                neg &= ~inside
+                first = self.nflag + np.cumsum(counts) - counts
+                poly = counts > 1
+                self._cuts[k] = np.column_stack([starts[poly], stops[poly], first[poly], counts[poly]])
+                self.nflag += int(counts.sum())
+                if self.nobs + self.nflag >= 2**31:
+                    raise ValueError("too many pixels and flagged samples on this rank for int32 labels")
+                # Constant runs use the offset kernels, with no run metadata;
+                # higher orders have zero sky rows and their coefficients C.
+                p[inside] = np.repeat(np.where(poly, -1, self.nobs + first), lengths)
             flagged = np.flatnonzero(neg)
             if flagged.size:
-                if not (overwrite_pix and p.flags.writeable):
-                    p = p.copy()
-                if flag_method == "act":
-                    edges = np.flatnonzero(np.diff(np.r_[False, neg, False].astype(np.int8)))
-                    starts, stops = edges[::2], edges[1::2]
-                    lengths = stops - starts
-                    counts = _act_ncoeff(lengths, rates[k], act_ncoeff)
-                    first = self.nflag + np.cumsum(counts) - counts
-                    poly = counts > 1
-                    self._cuts[k] = np.column_stack([starts[poly], stops[poly], first[poly], counts[poly]])
-                    # Chunk workers write C^T f in place: coefficient ranges must not overlap
-                    own = slice(self.nflag, self.nflag + int(counts.sum()))
-                    if np.any(first < own.start) or np.any(first + counts > own.stop):
-                        raise RuntimeError("ACT cut coefficients outside the range of their chunk")
-                    self.nflag = own.stop
-                    if self.nobs + self.nflag >= 2**31:
-                        raise ValueError("too many pixels and flagged samples on this rank for int32 labels")
-                    # Constant cuts use the existing offset kernels, with no
-                    # run metadata. Higher orders have zero sky rows and C.
-                    p[flagged] = np.repeat(np.where(poly, -1, self.nobs + first), lengths)
-                else:
-                    labels, unknown = np.unique(p[flagged], return_inverse=True)
-                    if flag_preconditioner == "sine":
-                        sine_runs.extend((k, self.nflag + lo, n) for lo, n in _unknown_runs(flagged, unknown))
-                    p[flagged] = self.nobs + self.nflag + unknown
-                    self.nflag += labels.size
-                self.ip[k] = p
+                labels, unknown = np.unique(p[flagged], return_inverse=True)
+                if flag_preconditioner == "sine":
+                    sine_runs.extend((k, self.nflag + lo, n) for lo, n in _unknown_runs(flagged, unknown))
+                p[flagged] = self.nobs + self.nflag + unknown
+                self.nflag += labels.size
+            self.ip[k] = p
         if self.nobs + self.nflag >= 2**31:
             raise ValueError("too many pixels and flagged samples on this rank for int32 labels")
         self._root = comm is None or comm.rank == 0
@@ -2439,15 +2382,14 @@ class GLS:
                 self._tm[f"of which workers (thread-s): {name}"] = self._tm.get(f"of which workers (thread-s): {name}", 0.0) + dt
 
     def _chunk_tod(self, k, v, tod, loc, c2, s2, pol, slot=None):
-        """P v, or chunk TOD (marginalized flags set to 0, gap fills kept);
-        with a chunk worker's `slot`, in its buffer and single-threaded."""
+        """P v, or the chunk TOD (every sample used); with a chunk worker's
+        `slot`, in its buffer and single-threaded."""
         ip = self.ip[k]
         if v is None:
             t = np.asarray(tod[k], dtype=float)
-            if self._filled_flags and not np.all(np.isfinite(t[(ip < 0) & (ip != EXCLUDED)])):
-                raise ValueError("flag_method='fill' needs finite gap-filled TOD at flagged samples; make_maps fills it (GapFill)")
-            if self.nflag and not self._use_flagged_tod:  # the TOD of flagged samples is not used (it may be NaN)
-                t = np.where(((ip < 0) & (ip != EXCLUDED)) | (ip >= self.nobs), 0.0, t)
+            if not np.isfinite(t).all():
+                raise ValueError(f"the TOD of chunk {k} is not finite: every sample is used (set flagged samples, "
+                                 "e.g. to 0)")
             return t
         t = np.empty(ip.size) if slot is None else slot["t"][: ip.size]
         (_project if slot is None else _project_1)(ip, self._full, c2, s2, pol, *self._grad_arrays(k), loc, t)
@@ -2500,7 +2442,7 @@ class GLS:
         samples (one unknown per sample, contiguous unknowns), the inverse of
         its diagonal block of N^-1 approximated as S diag(1 / w(f_j)) S, S the
         orthonormal DST-I of length N = length and f_j = j / (2 (N + 1)) (as
-        gapfill._gap_preconditioner). Runs of the same N are transformed
+        gaps._gap_preconditioner). Runs of the same N are transformed
         together; zero padding them to a fast DST-I length (by ~1%) was 5x
         faster but saved 2 PCG iterations instead of 14 (jobs 23496699, 23466601).
         Returns groups (one per thread) of buckets (N, first unknowns,
@@ -2579,16 +2521,15 @@ class GLS:
         return self._apply(tod=_chunks(tod)).reshape(self.ncomp, self.nloc)
 
     @abort_on_error
-    def solve(self, tod, x0=None, tol=1e-15, maxiter=2000, recompute_every=10, verbose=False, flags0=None, reduce=0.0, bb=None):
+    def solve(self, tod, x0=None, tol=1e-15, maxiter=2000, recompute_every=10, verbose=False, flags0=None, rtol=None, bb=None):
         """Run PCG on `tod` (same chunk layout as `pix`).
 
         Stops when norm(r)^2 / norm(b)^2 < tol (same criterion as SANEPIC),
-        or, with reduce > 0, as soon as norm(r)^2 is `reduce` times below its
-        value at the start (SANEPIC -Y; "converged" stays norm(r)^2 /
-        norm(b)^2 <= tol). bb: the norm(b)^2 the residuals are divided by,
-        instead of that of this b (the global iterations of make_maps use
-        that of their first solve, as SANEPIC its var00); info["bb"] is the
-        one used.
+        or, with rtol, as soon as norm(r)^2 is rtol times its value at the
+        start ("converged" stays norm(r)^2 / norm(b)^2 <= tol). bb: the
+        norm(b)^2 the residuals are divided by, instead of that of this b
+        (the refills of make_maps use that of their first solve); info["bb"]
+        is the one used.
         x0: optional starting map (ncomp, nobs). Returns (map (ncomp, nobs) on
         every rank, info dict) with "iterations", "converged", "residuals"
         (norm(r)^2 / norm(b)^2 at each iteration) and "amplitudes" (the
@@ -2638,7 +2579,7 @@ class GLS:
         warm = flags0 is not None and self.nflag > 0  # local: _pcg makes start collective
         if warm:
             x[self._nsky : self._nsky + self.nflag] = flags0
-        x, it, history, bb = self._pcg(b, x, x0 is not None or warm, tol, maxiter, recompute_every, verbose, reduce, bb)
+        x, it, history, bb = self._pcg(b, x, x0 is not None or warm, tol, maxiter, recompute_every, verbose, rtol, bb)
         x[a0:] += mean
         a0 = self._nsky + self.nflag
         shared = x[len(x) - self._nsh_loc :].copy() if self._root else None
@@ -2688,20 +2629,19 @@ class GLS:
         self._slots = []
         self._maps = None
 
-    def _pcg(self, b, x, start, tol, maxiter, recompute_every, verbose, reduce=0.0, bb=None):
+    def _pcg(self, b, x, start, tol, maxiter, recompute_every, verbose, rtol=None, bb=None):
         """PCG on A x = b from x (`start`: x is not 0); returns (x, iterations,
         norm(r)^2 / bb at each iteration, bb), bb being norm(b)^2 if not
-        given; with reduce > 0, it also
-        stops when norm(r)^2 is `reduce` times below its start. `start` and `verbose` decide
+        given; with rtol, it also stops when norm(r)^2 is rtol times its start. `start` and `verbose` decide
         collective steps (the first product, the block shares): taken from
         all ranks (any start, the verbose of rank 0)."""
         if self.comm is not None:
             start = self.comm.allreduce(int(bool(start))) > 0
             verbose = self.comm.bcast(verbose)
         with numba_threads(self.nthreads):
-            return self._pcg_loop(b, x, start, tol, maxiter, recompute_every, verbose, reduce, bb)
+            return self._pcg_loop(b, x, start, tol, maxiter, recompute_every, verbose, rtol, bb)
 
-    def _pcg_loop(self, b, x, start, tol, maxiter, recompute_every, verbose, reduce=0.0, bb=None):
+    def _pcg_loop(self, b, x, start, tol, maxiter, recompute_every, verbose, rtol=None, bb=None):
         own = self._dot(b, b)
         if own == 0:  # b = 0: the solution is x = 0
             x[:] = 0.0
@@ -2713,7 +2653,7 @@ class GLS:
         d = z.copy()
         delta = self._dot(r, z)
         history = [self._dot(r, r) / bb]
-        stop = max(tol, history[0] / reduce) if reduce > 0 else tol
+        stop = max(tol, history[0] * rtol) if rtol else tol
         true_residual = True  # r was computed as b - A x in float64
         talk = verbose and (self.comm is None or self.comm.rank == 0)
         alphas, betas = [], []  # diagnostics (verbose): Lanczos estimates of the eigenvalues of M^-1 A

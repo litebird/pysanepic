@@ -2,6 +2,48 @@
 
 ## Unreleased
 
+- **Breaking**: the treatment of the missing samples of a chunk (runs of
+  flagged samples shorter than `split_gap_s`, padding margins) is one
+  setting, `GLSParameters.gaps = Gaps(...)` (new module `pysanepic.gaps`,
+  formerly `gapfill`), with three independent choices and the refills:
+  - `unknowns`, what the GLS fits on the flagged samples: `"sample"`
+    (default, formerly `flag_method="marginalize"`), `"offset"`,
+    `Polynomial(ncoeff=...)` (formerly `ACTCuts`, `"act"`) or `None` (no
+    unknowns, formerly `GapFill`);
+  - `fill`, their TOD: `"zero"` (default), `"linear"` (formerly
+    `GapFill(mode="local_white")`), `"conditional_mean"` (formerly
+    `GapFill(mode="conditional_mean")`, and with `unknowns="offset"` the
+    former `flag_method="inpaint"`) or `"conditional_draw"` (formerly
+    `GapFill(mode="constrained")`);
+  - `margin_fill`, the TOD of the margins: `"zero"` (default), `"extrapolate"`
+    or `"conditional_mean"` (formerly `pad_fill="inpaint"`);
+  - `refill_iterations` and `refill_tol` (formerly `pad_iterations` and
+    `pad_reduce`, now the fraction 1 / pad_reduce), and the options of the
+    conditional fills `fill_tol`, `fill_maxiter`, `fill_preconditioner` and
+    `seed`.
+  Removed: `GLSParameters.flag_method`, `pad_fill`, `pad_iterations`,
+  `pad_reduce`, the classes `ACTCuts` and `GapFill`, no aliases. Each value
+  has one name; a misspelt one suggests the closest, and the combinations
+  that are not allowed (e.g. a random fill with unknowns, a seed without a
+  random fill, a conditional fill of the runs with margins not filled in the
+  same way) raise ValueError. `MapResult.pad_iterations` and
+  `gap_fill_iterations` are now `solve_iterations` (always set: one element
+  without refills) and `fill_iterations`.
+  Behaviour changes: the random fills have one stream per chunk
+  (`default_rng([seed, rank, chunk])`), so the realizations differ from
+  before; the margins of a DetectorGroup are filled jointly with its common
+  modes; the samples out of the calibration masks always have one unknown
+  each, whatever `gaps` (with `"offset"` they had one per run). The other
+  maps are identical to the previous version (checked on 23 cases, serial
+  and with 2 MPI ranks).
+  Low-level `GLS`: `flag_method`, `act_ncoeff`, `flag_sampling_rate_hz` and
+  `use_flagged_tod` are removed; the label `EXCLUDED` is now `NO_UNKNOWNS`
+  (samples with no unknowns, the filled TOD used), the polynomial runs are
+  given explicitly (`polynomials`, `(start, stop, ncoeff)` per chunk), the
+  TOD is used as given (it must be finite: the flagged samples are no longer
+  set to 0 by the GLS), and `solve(reduce=...)` is `rtol`. The entries below
+  use the former names.
+
 - New `flag_method="inpaint"`: each run of flagged samples of a chunk gets
   one intensity-only unknown and is inpainted like the margins, in the same CG
   (the conditional mean of the noise given the other samples), at the first
