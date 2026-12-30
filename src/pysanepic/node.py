@@ -137,14 +137,21 @@ class Node:
         on the node). One per `name`, reused and enlarged when needed: fetch it
         again before each use (an enlargement frees the old one), after a
         `barrier` if other ranks may still be using it."""
-        win, size = self._wins.get(name, (None, 0))
+        win, size, start = self._wins.get(name, (None, 0, 0))
         if n > size:
-            if win is not None:
-                win.Unlock_all()
-                win.Free()
-            win = self._window(8 * n, 8)
-            self._wins[name] = win, n
-        return np.ndarray(n, np.float64, buffer=win.Shared_query(0)[0])
+            self.release(name)
+            win = self._window(8 * n + 64, 8)
+            # from a cache line on (the same offset in the pages of every rank)
+            start = self.comm.bcast(-np.frombuffer(win.Shared_query(0)[0], np.uint8).ctypes.data % 64)
+            self._wins[name] = win, n, start
+        return np.ndarray(n, np.float64, buffer=win.Shared_query(0)[0], offset=start)
+
+    def release(self, name):
+        """Free the array `name` of `work`, if any (collective on the node)."""
+        if name in self._wins:
+            win = self._wins.pop(name)[0]
+            win.Unlock_all()
+            win.Free()
 
     def output(self, shape, dtype):
         """A new array shared by the ranks of the node, for a result handed to
@@ -213,7 +220,7 @@ class Node:
 
     def barrier(self):
         """Wait for the ranks of the node, the stores of each one visible to all."""
-        wins = [w for w, _ in self._wins.values()] + [w for w, _ in self._outs]
+        wins = [w for w, *_ in self._wins.values()] + [w for w, _ in self._outs]
         for win in wins:
             win.Sync()
         self.comm.Barrier()
@@ -265,7 +272,7 @@ class Node:
 
     def free(self):
         """Free the shared windows (collective on the node)."""
-        for win, _ in list(self._wins.values()) + self._outs:
+        for win, *_ in list(self._wins.values()) + self._outs:
             win.Unlock_all()
             win.Free()
         self._wins, self._outs = {}, []

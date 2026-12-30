@@ -737,14 +737,64 @@ _ROUND_BYTES = 2**29  # a map per node, one thread: the chunks of a set of round
 _COVERAGE_BYTES = 512 * 1024**2
 
 
+_BLOCK = 64  # pixels of a block of _touched_blocks
+
+
+@numba.njit(nogil=True, cache=True)
+def _touched_blocks(ip, nobs, touched):
+    """touched[b] = True for the blocks b of _BLOCK pixels hit by a chunk."""
+    for p in ip:
+        if 0 <= p < nobs:
+            touched[p // _BLOCK] = True
+
+
 @numba.njit(parallel=True, cache=True)
-def _reduce_maps(maps, buf):
-    """buf += sum of the private maps of the chunk workers, which are zeroed."""
-    for p in numba.prange(buf.shape[0]):
+def _reduce_maps(maps, touched, buf):
+    """buf += sum of the private maps of the chunk workers, which are zeroed:
+    only the blocks of pixels each worker has hit (`touched`; one day of
+    scan sees about half of the sky), the others are 0."""
+    for b in numba.prange(touched.shape[1]):
         for w in range(maps.shape[0]):
-            for c in range(buf.shape[1]):
-                buf[p, c] += maps[w, p, c]
-                maps[w, p, c] = 0.0
+            if touched[w, b]:
+                for p in range(b * _BLOCK, min((b + 1) * _BLOCK, buf.shape[0])):
+                    for c in range(buf.shape[1]):
+                        buf[p, c] += maps[w, p, c]
+                        maps[w, p, c] = 0.0
+
+
+@numba.njit(parallel=True, cache=True)
+def _sum_ranks(maps, lo, out):
+    """out[p] = sum over the ranks r of maps[r, lo + p]."""
+    for p in numba.prange(out.shape[0]):
+        for c in range(out.shape[1]):
+            v = 0.0
+            for r in range(maps.shape[0]):
+                v += maps[r, lo + p, c]
+            out[p, c] = v
+
+
+def _aligned_zeros(shape):
+    """np.zeros (float64) starting at a cache line: the I/Q/U, gradient and
+    Hessian of a pixel are 64 bytes, one line instead of two."""
+    n = int(np.prod(shape, dtype=np.int64))
+    x = np.zeros(n + 8)
+    a = (-x.ctypes.data % 64) // 8
+    return x[a : a + n].reshape(shape)
+
+
+@numba.njit(parallel=True, cache=True)
+def _zero(x):
+    """x[:] = 0, x 1D."""
+    for i in numba.prange(x.size):
+        x[i] = 0.0
+
+
+@numba.njit(parallel=True, cache=True)
+def _masked_rows(sums, mask, out):
+    """out (ncomp, n) = sums (n, ncomp) transposed, 0 where not `mask` (ncomp, n)."""
+    for p in numba.prange(sums.shape[0]):
+        for c in range(sums.shape[1]):
+            out[c, p] = sums[p, c] if mask[c, p] else 0.0
 
 
 # PCG vectors: the pixels of this rank, then the unknowns of the flagged samples
@@ -1293,13 +1343,15 @@ class _RankSum:
     """The counterpart of _NodeSum with a full map per rank (full_maps
     "rank"): the ranks add their chunks to their own map (zeroed; `out`
     reused if given), then a reduce-scatter (_scatter_sum) gives each rank
-    its pixels (`local`)."""
+    its pixels (`local`); if `out` is that of this rank in the shared `maps`
+    of the ranks of the node, they are summed there (GLS._node_sum)."""
 
-    def __init__(self, gls, ncols, out=None):
-        self.gls = gls
+    def __init__(self, gls, ncols, out=None, maps=None):
+        self.gls, self.maps = gls, maps
         self.map = np.zeros((gls.nobs, ncols)) if out is None else out
         if out is not None:
-            out[:] = 0.0
+            with numba_threads(gls.nthreads):
+                _zero(out.reshape(-1))
 
     def backproject(self, items, locbuf):
         """P^T t of the chunks items (ip, t, c2, s2, pol, gx, gy, grad); their
@@ -1317,6 +1369,8 @@ class _RankSum:
 
     def local(self, by_column=False):
         """This rank's pixels (nloc, ncols) of the sums over all the ranks."""
+        if self.maps is not None:
+            return self.gls._node_sum(self.maps)
         return self.gls._scatter_sum(self.map, by_column)
 
 
@@ -1601,7 +1655,7 @@ class GLS:
         self._w32 = {}  # weights in float32, by id of the (shared) float64 arrays
         self._fftbuf = {}  # FFT work buffers, reused over chunks and iterations
         self._slots = []  # work buffers of the chunk workers (see _apply_chunks)
-        self._maps = None  # their private P^T maps
+        self._maps = self._touched = None  # their private P^T maps, and the pixels hit in each (_touched_blocks)
         self._pool = None
         fl = [p.size for p in self.ip] if fft_lengths is None else np.broadcast_to(fft_lengths, (len(self.ip),)).tolist()
         self._nfft = [int(m) for m in fl]
@@ -2129,13 +2183,13 @@ class GLS:
         self.precond[bad] = np.eye(self.ncomp) / d[bad][:, None, :]
         self.precond *= self.mask.T[:, :, None] & self.mask.T[:, None, :]
 
-    def _apply_precond(self, r):
+    def _apply_precond(self, r, out):
+        """out = the inverse blocks of the pixels times r, both (ncomp, nloc)."""
         if self.precond.ndim == 2:
-            return self.precond * r
-        out = np.empty_like(r)
+            np.multiply(self.precond, r, out=out)
+            return
         with numba_threads(self.nthreads):
             _apply_blocks(self.precond, r, out)
-        return out
 
     def _scatter_sum(self, full, by_column=False):
         """Sum a full (nobs, k) array over ranks; return this rank's pixels (nloc, k).
@@ -2154,12 +2208,35 @@ class GLS:
             out[:, j] = col
         return out
 
-    def _sums(self, ncols, nunits, out=None):
+    def _node_sum(self, maps):
+        """This rank's pixels (nloc, k) of the sums over all the ranks of their
+        maps, `maps` (ranks of the node, nobs, k) in shared memory: each rank
+        sums a part of the pixels with its threads (its own pixels, on one
+        node), then the leaders exchange the sums of the nodes. In the order
+        of the ranks. Collective."""
+        node = self._node
+        node.barrier()  # the maps are complete
+        with numba_threads(self.nthreads):
+            if self._pcomm.size == node.comm.size:
+                out = np.empty((self.nloc, maps.shape[2]))
+                _sum_ranks(maps, self.lo, out)
+                node.barrier()  # the ranks may zero their maps
+                return out
+            total = node.work("sum", self.nobs * maps.shape[2]).reshape(self.nobs, maps.shape[2])
+            lo, hi = node.part(self.nobs)
+            _sum_ranks(maps, lo, total[lo:hi])
+        node.reduce(total, self._layout)
+        a = self.lo - self._layout.lo
+        out = total[a : a + self.nloc].copy()
+        node.barrier()
+        return out
+
+    def _sums(self, ncols, nunits, out=None, maps=None):
         """An accumulator of per-pixel sums over the ranks, ncols columns: a
         _NodeSum (one map per node, nunits sets of rounds on this rank) or a
-        _RankSum (a map per rank, `out` reused if given), by full_maps.
+        _RankSum (a map per rank, `out` reused if given, see there for `maps`), by full_maps.
         Collective with a map per node."""
-        return _NodeSum(self, ncols, nunits) if self._node_maps else _RankSum(self, ncols, out)
+        return _NodeSum(self, ncols, nunits) if self._node_maps else _RankSum(self, ncols, out, maps)
 
     def _coverage_local(self, scale=None):
         """The coverage of this rank's pixels (nloc, _ncov), summed over the
@@ -2334,17 +2411,27 @@ class GLS:
         ducc0.fft.c2r(f, lastsize=m, forward=False, inorm=2, out=out, nthreads=nthreads)
         return out[:n]
 
-    def _apply(self, v=None, tod=None, exact=False, prior=True):
+    def _apply(self, v=None, tod=None, exact=False, prior=True, out=None):
         """P^T N^-1 P v (+ the precisions of the priors times v, unless not
         `prior`) or P^T N^-1 tod (without the priors), one chunk at a time. v and the result
         are flat PCG vectors: this rank's pixels (ncomp, nloc) raveled, then the
         unknowns of its flagged samples. FFTs in float32 only for P^T N^-1 P v
-        with fft_dtype=np.float32 and not `exact`."""
+        with fft_dtype=np.float32 and not `exact`. The result is `out` if given
+        (a PCG vector, not v)."""
         single = self._single and v is not None and not exact
-        if self._locbuf is None:
-            # the map for P^T (one per node: below; the search direction for P: _set_full)
-            self._buf = None if self._node_maps else np.empty((self.nobs, self.ncomp))
-            self._locbuf = np.empty(self.nflag + self.namp)
+        a = self._nsky + self.nflag + self.namp
+        out = np.empty(a + self._nsh_loc) if out is None else out
+        self._locbuf = out[self._nsky : a]  # the unknowns of this rank, summed in place
+        # the map for P^T (one per node: below; the search direction for P: _set_full)
+        maps = None
+        if self._node_maps:
+            self._buf = None
+        elif self._node is not None and self._node.comm.size > 1:  # fetched at each product, as in _set_full
+            n = self._node.comm.size
+            maps = self._node.work("ranks", n * self.nobs * self.ncomp).reshape(n, self.nobs, self.ncomp)
+            self._buf = maps[self._node.comm.rank]
+        elif self._buf is None:
+            self._buf = _aligned_zeros((self.nobs, self.ncomp))
         loc = self._locbuf[:0]
         tm = self._tm
         if v is not None:
@@ -2357,9 +2444,10 @@ class GLS:
         free = [k for k in range(len(self.ip)) if not self._grouped[k]]
         groups = self._round_groups(free)
         # with a map per node: one set of rounds per group, and per chunk with common modes
-        buf = self._sums(self.ncomp, len(groups) + sum(len(c) for c, _, _ in self._groups), out=self._buf)
-        self._locbuf[:] = 0.0
+        buf = self._sums(self.ncomp, len(groups) + sum(len(c) for c, _, _ in self._groups), out=self._buf, maps=maps)
         self._shbuf = np.zeros(self.nshared)
+        with numba_threads(self.nthreads):
+            _zero(self._locbuf)
         with numba_threads(self.nthreads), tm.phase("chunks (P, N^-1, templates, P^T)"):
             if min(self.nthreads, len(free)) > 1:
                 self._apply_chunks(free, v, tod, loc, single, buf)
@@ -2384,7 +2472,10 @@ class GLS:
         if v is not None and prior:  # precision * v
             self._locbuf[self.nflag :] += self._prior[0] * loc[self.nflag : self.nflag + self.namp]
             sh = sh + self._shprior[0] * self._shv
-        return np.concatenate([(sums.T * self.mask).ravel(), self._locbuf, self._project_shared(sh)[: self._nsh_loc]])
+        with numba_threads(self.nthreads):
+            _masked_rows(sums, self.mask, out[: self._nsky].reshape(self.ncomp, self.nloc))
+        out[a:] = self._project_shared(sh)[: self._nsh_loc]
+        return out
 
     def _set_full(self, loc):
         """The search direction (nobs, ncomp) for P in self._full, from the pixels
@@ -2393,7 +2484,7 @@ class GLS:
         communicator may have enlarged it)."""
         if self._node is None:
             if self._full is None:
-                self._full = np.empty((self.nobs, self.ncomp))
+                self._full = _aligned_zeros((self.nobs, self.ncomp))
             self._full[:] = loc
             return
         node = self._node
@@ -2443,7 +2534,11 @@ class GLS:
             slot["nfft"] = max(self._nfft[k] for k in batch)
         slots = self._slots[:nw]
         if private and (self._maps is None or self._maps.shape[0] < nw):
-            self._maps = np.zeros((nw, *buf.map.shape))  # zeroed again by _reduce_maps
+            self._maps = _aligned_zeros((nw, *buf.map.shape))  # zeroed again by _reduce_maps
+            self._touched = np.zeros((nw, -(-self.nobs // _BLOCK)), bool)
+            for j, batch in enumerate(batches):  # the batches are the same at every product
+                for k in batch:
+                    _touched_blocks(self.ip[k], self.nobs, self._touched[j])
         flag = self._locbuf[: self.nflag]  # disjoint labels for each chunk
         for j, slot in enumerate(slots):
             slot["times"] = {}
@@ -2484,7 +2579,7 @@ class GLS:
                     work((k, slots[j]))
 
             list(pool.map(work_batch, range(nw)))
-            _reduce_maps(self._maps[:nw], buf.map)
+            _reduce_maps(self._maps, self._touched, buf.map)
         else:
             for i in range(0, len(ks), nw):  # the groups of _round_groups: one set of rounds each
                 batch = ks[i : i + nw]
@@ -2593,12 +2688,14 @@ class GLS:
 
         def work(group):
             for n, first, inv in group:
-                idx = first[:, None] + np.arange(n)
-                buf = r[idx]
+                buf = np.empty((len(first), n))
+                for i, a in enumerate(first):
+                    buf[i] = r[a : a + n]
                 ducc0.fft.dst(buf, type=1, axes=(1,), inorm=1, out=buf, nthreads=1)
                 buf *= inv
                 ducc0.fft.dst(buf, type=1, axes=(1,), inorm=1, out=buf, nthreads=1)
-                z[idx] = buf
+                for i, a in enumerate(first):
+                    z[a : a + n] = buf[i]
 
         if len(self._sine) == 1:
             work(self._sine[0])
@@ -2606,11 +2703,11 @@ class GLS:
             with ThreadPoolExecutor(len(self._sine), thread_name_prefix="pysanepic-sine") as pool:
                 list(pool.map(work, self._sine))
 
-    def _precond_flat(self, r):
+    def _precond_flat(self, r, out=None):
+        """M^-1 r (a PCG vector), into `out` if given."""
         with self._tm.phase("preconditioner"):
-            sky = self._apply_precond(r[: self._nsky].reshape(self.ncomp, self.nloc))
-            z = np.empty_like(r)
-            z[: self._nsky] = sky.ravel()
+            z = np.empty_like(r) if out is None else out
+            self._apply_precond(r[: self._nsky].reshape(self.ncomp, self.nloc), z[: self._nsky].reshape(self.ncomp, self.nloc))
             _mul(z[self._nsky :], r[self._nsky :], self._locprec)
             if self._sine is not None:
                 self._apply_sine(r[self._nsky : self._nsky + self.nflag], z[self._nsky : self._nsky + self.nflag])
@@ -2746,11 +2843,13 @@ class GLS:
         return cov if self.comm is None else self.comm.bcast(cov)
 
     def _free(self):
-        """Free the work maps and FFT buffers (allocated again when needed)."""
+        """Free the work maps and FFT buffers (allocated again when needed). Collective with MPI."""
         self._full = self._buf = self._locbuf = None
         self._fftbuf = {}
         self._slots = []
-        self._maps = None
+        self._maps = self._touched = None
+        if self._node is not None:
+            self._node.release("ranks")
 
     def _pcg(self, b, x, start, tol, maxiter, recompute_every, verbose, reduce=0.0, bb=None):
         """PCG on A x = b from x (`start`: x is not 0); returns (x, iterations,
@@ -2786,19 +2885,19 @@ class GLS:
             if talk:
                 print(f"iter    0  |r|^2/|b|^2 = {history[-1]:.3e}  blocks {blocks}", flush=True)
 
-        it = 0
+        it, q = 0, None
         t = time.perf_counter()
         while it < maxiter and history[-1] > stop:
-            q = self._apply(d)
+            q = self._apply(d, out=q)
             alpha = delta / self._dot(d, q)
             alphas.append(alpha)
             _axpy(x, alpha, d)
             true_residual = (it + 1) % recompute_every == 0  # after every recompute_every-th step
             if true_residual:
-                r = b - self._apply(x, exact=True)  # true residual, avoids drift
+                r = b - self._apply(x, exact=True, out=q)  # true residual, avoids drift
             else:
                 _axpy(r, -alpha, q)
-            z = self._precond_flat(r)
+            z = self._precond_flat(r, out=z)
             delta_new = self._dot(r, z)
             betas.append(delta_new / delta)
             _xpby(d, z, delta_new / delta)
@@ -2808,9 +2907,9 @@ class GLS:
             if self._single and history[-1] <= stop and not true_residual:
                 # converged in single precision: check the true residual, and
                 # restart from it if it is not below tol
-                r = b - self._apply(x, exact=True)
+                r = b - self._apply(x, exact=True, out=q)
                 history[-1] = self._dot(r, r) / bb
-                z = self._precond_flat(r)
+                z = self._precond_flat(r, out=z)
                 d = z.copy()
                 delta = self._dot(r, z)
                 if talk:
@@ -2831,7 +2930,7 @@ class GLS:
         in every block) in the maps, the flagged samples, the local and the
         shared amplitudes, as a string (collective)."""
         a, b, c = self._nsky, self._nsky + self.nflag, self._nsky + self.nflag + self.namp
-        parts = np.array([np.dot(r[:a], z[:a]), np.dot(r[a:b], z[a:b]), np.dot(r[b:c], z[b:c]), np.dot(r[c:], z[c:])])
+        parts = np.array([_block_dots(r[i:j], z[i:j], _DOT_BLOCKS).sum() for i, j in ((0, a), (a, b), (b, c), (c, r.size))])
         if self.comm is not None:
             parts = self.comm.allreduce(parts)
         tot = parts.sum()
