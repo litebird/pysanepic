@@ -92,52 +92,6 @@ def test_samples_shared_by_threads(monkeypatch, order):
         np.testing.assert_array_equal(x, res[0][1])
 
 
-@pytest.mark.parametrize("fft_dtype", [np.float64, np.float32])
-@pytest.mark.parametrize("one_unknown_per_run", [False, True])
-def test_last_chunks_split_among_threads(monkeypatch, fft_dtype, one_unknown_per_run):
-    """7 chunks on 4 threads: the last 3 are split among all the threads, with
-    the products of whole chunks; not if several samples share an unknown."""
-    import pysanepic.gls as kernels
-    from pysanepic import GLS
-
-    rng = np.random.default_rng(17)
-    nc, ns, npix = 7, 1000, 200
-    pix = rng.integers(npix, size=(nc, ns))
-    pix[:, 240:560] = -1 if one_unknown_per_run else -1 - np.arange(320)  # across the bounds of the parts
-    pix[2, 700:720] = kernels.EXCLUDED
-    psi, gamma = rng.uniform(0, np.pi, (nc, ns)), rng.uniform(0.6, 1, (nc, ns))
-    values, columns = rng.normal(size=(nc, ns)), rng.normal(size=(nc, ns, 2))
-    labels = np.arange(ns) // 300
-
-    def gls(share):
-        monkeypatch.setattr(kernels, "_FFT_SHARE", share)
-        g = GLS(pix, psi, np.tile(1 / (1 + 1 / (1.0 + np.arange(ns // 2 + 1))), (nc, 1)),
-                pol_efficiency=gamma, nthreads=4, fft_dtype=fft_dtype, offsets=(values, columns[..., 0]), subpixel_order=2,
-                templates=[(k, values[k], labels + 4 * k) for k in range(nc)] + [(k, columns[k, :, 1], 28) for k in range(nc)],
-                shared_templates=[(k, columns[k], np.arange(2)) for k in range(nc)])
-        v = np.random.default_rng(3).normal(size=g._nsky + g.nflag + g.namp + g._nsh_loc)
-        return g, [g._apply(v), g._apply(tod=list(values)), g._apply(v)]
-
-    g, ref = gls(10.0)
-    assert g._plan[1] == []
-    g, out = gls(0.4)
-    assert len(g._plan[1]) == (0 if one_unknown_per_run else 3)
-    assert np.array_equal(out[0], out[2])
-    for a, b in zip(out, ref):
-        assert np.abs(a - b).max() < 1e-13 * np.abs(b).max()
-
-
-def test_worker_batches():
-    """Every chunk once; a tail only when the chunks do not fill the workers."""
-    from pysanepic.gls import _worker_batches
-
-    for sizes, nw, ntail in (([5] * 12, 7, 5), ([5] * 14, 7, 0), ([5] * 4, 7, 0), ([5] * 12, 1, 0), ([5] * 13, 7, 6),
-                             ([9, 1, 1, 1, 1, 1], 2, 0)):
-        batches, tail = _worker_batches(sizes, nw, True)
-        assert len(tail) == ntail and sorted(sum(batches, tail)) == list(range(len(sizes)))
-        assert _worker_batches(sizes, nw, False)[1] == []
-
-
 def test_resolve_nthreads(monkeypatch):
     monkeypatch.delenv("OMP_NUM_THREADS", raising=False)
     assert resolve_nthreads() == 1  # default: one thread per process, as litebird_sim

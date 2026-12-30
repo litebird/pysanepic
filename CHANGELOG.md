@@ -14,8 +14,6 @@
   - in the PCG, no serial copies of the vectors, the sum over the processes of a
     node in shared memory, and P^T without private maps (many threads) on
     lists of the samples of each thread;
-  - the last chunks, when they are not a multiple of the threads, split among
-    all the threads (except their FFTs);
   - the sub-pixel terms of the gain template in threads.
   With `verbose`, the time of the maps is printed after the table of the last
   solve.

@@ -75,13 +75,10 @@ chunks of a `DetectorGroup` (common modes), each chunk is processed by all the
 threads: each one reads all the pixel indices of the chunk and adds only the
 samples of its own range of pixels.
 
-With private maps, when the chunks are not a multiple of the threads (12 chunks
-and 7 threads), the last ones (5) are split among all the threads, which
-otherwise would wait for them: angles, P, the templates and $P^T$ by samples, while
-their FFTs stay one per thread. The split is fixed, so that repeated products are
-identical. Chunks with ACT cuts, or with several flagged samples per unknown, are
-not split. The FFTs of the last chunks still leave threads idle: a number of chunks
-per process that is a multiple of the threads, or much larger, avoids it.
+The chunks are the unit of work of the threads: with 12 chunks and 7 threads two
+threads wait while the others process their second chunk (14% of the thread
+time of the product). A number of chunks per process that is a multiple of
+the threads, or much larger, avoids it.
 
 During setup, the coverage uses up to 8 workers, each with its full-sky
 accumulator (56 bytes per pixel, 296 with `subpixel_order=2`), if they fit in

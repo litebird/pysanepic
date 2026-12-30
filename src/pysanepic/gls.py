@@ -642,39 +642,6 @@ def _ritz_summary(alphas, betas):
             + " ".join(f"{e:.3e}" for e in ev[:6]))
 
 
-def _template_span(values, labels, span):
-    """The samples `span` of a template entry (see _template_add)."""
-    return values[span], labels[span] if np.ndim(values) == 1 and np.ndim(labels) == 1 else labels
-
-
-def _worker_batches(sizes, nw, split):
-    """(batches, tail): the chunks of FFT lengths `sizes` for nw workers. Largest
-    first, each to the worker with the smallest load (deterministic). When
-    len(sizes) is not a multiple of nw, some workers would wait while the others
-    process one more chunk: with `split`, those last chunks are the `tail`,
-    processed by all the workers after their batches (see GLS._apply_tail),
-    if that is estimated to be faster."""
-
-    def assign(order):
-        batches, loads = [[] for _ in range(nw)], [(0, j) for j in range(nw)]
-        for i in order:
-            load, j = heapq.heappop(loads)
-            batches[j].append(i)
-            heapq.heappush(loads, (load + sizes[i], j))
-        return [sorted(b) for b in batches], max(loads)[0]
-
-    order = sorted(range(len(sizes)), key=lambda i: -sizes[i])
-    batches, longest = assign(order)
-    n = len(sizes) % nw
-    if split and n and len(sizes) > nw:
-        head, before = assign(order[:-n])
-        tail = sorted(order[-n:])
-        last = [sizes[i] for i in tail]
-        if before + _FFT_SHARE * max(last) + (1 - _FFT_SHARE) * sum(last) / nw < 0.97 * longest:
-            return head, tail
-    return batches, []
-
-
 def _tmpl_kind(values, labels):
     """The kind of a template entry, for the timers."""
     if np.ndim(values) == 2:
@@ -807,10 +774,6 @@ _ROUND_BYTES = 2**29  # a map per node, one thread: the chunks of a set of round
 # Coverage accumulators are larger than I/Q/U maps (7 float64 columns, 37 with
 # the sub-pixel terms of order 2). Above this budget, one for all the threads.
 _COVERAGE_BYTES = 512 * 1024**2
-
-# Share of the FFTs in the time of a chunk in the PCG (Leonardo, order 2 and 7
-# templates per chunk: 0.39); only used to choose whether to split the last chunks
-_FFT_SHARE = 0.4
 
 
 _BLOCK = 64  # pixels of a block of _touched_blocks
@@ -1740,7 +1703,6 @@ class GLS:
         self.template_dtype = template_dtype
         self._w32 = {}  # weights in float32, by id of the (shared) float64 arrays
         self._fftbuf = {}  # FFT work buffers, reused over chunks and iterations
-        self._plan = None  # the chunks of each worker and those split among them (see _apply_chunks)
         self._slots = []  # work buffers of the chunk workers (see _apply_chunks)
         self._orders = {}  # the samples of each thread in P^T without private maps (_RankSum.ordered)
         self._maps = self._touched = None  # their private P^T maps, and the pixels hit in each (_touched_blocks)
@@ -2164,10 +2126,10 @@ class GLS:
             a[g] -= a[g].mean()
         return a
 
-    def _template_back(self, k, f, loc=None, sh=None, serial=False, times=None, span=slice(None)):
+    def _template_back(self, k, f, loc=None, sh=None, serial=False, times=None):
         """Add T^T f of chunk k (f = N^-1 t) to the amplitudes in _locbuf and
         _shbuf (or in `loc` and `sh`, those of a chunk worker); `times`: a
-        chunk worker's timers; `span`: the samples of f, for a chunk without cuts."""
+        chunk worker's timers."""
         loc = self._locbuf[self.nflag :] if loc is None else loc
         sh = self._shbuf if sh is None else sh
         if self._cuts[k].size:
@@ -2178,11 +2140,11 @@ class GLS:
             _cut_transpose(self._cuts[k], f, self._locbuf)
         for values, labels in self._tmpl[k]:
             t0 = time.perf_counter()
-            _template_transpose(*_template_span(values, labels, span), f, loc)
+            _template_transpose(values, labels, f, loc)
             _tick(times, "T^T", "local", values, labels, t0)
         for values, labels in self._shared[k]:
             t0 = time.perf_counter()
-            _template_transpose(*_template_span(values, labels, span), f, sh)
+            _template_transpose(values, labels, f, sh)
             _tick(times, "T^T", "shared", values, labels, t0)
 
     def _set_coarse(self, coarse, diag_i):
@@ -2450,29 +2412,27 @@ class GLS:
             d = float(_block_dots(a, b, _DOT_BLOCKS).sum())
             return d if self.comm is None else self.comm.allreduce(d)
 
-    def _pol_arrays(self, k, slot=None, span=slice(None)):
+    def _pol_arrays(self, k, slot=None):
         """(pol, gamma cos 2a, gamma sin 2a) of chunk k, computed into buffers
-        that the next call overwrites (those of a chunk worker's `slot`, if
-        given; then only its samples `span`)."""
+        that the next call overwrites (those of a chunk worker's `slot`, if given)."""
         if not self.pol:
             return False, self._dummy, self._dummy
         n = self.ip[k].size
         if slot is not None:
-            c2, s2 = slot["c2"][:n][span], slot["s2"][:n][span]
-            gamma = self.gamma[k]
-            _cos_sin_1(self.angle2[k][span], gamma if gamma.size == 1 else gamma[span], c2, s2, _TRIG_COS, _TRIG_SIN)
+            c2, s2 = slot["c2"][:n], slot["s2"][:n]
+            _cos_sin_1(self.angle2[k], self.gamma[k], c2, s2, _TRIG_COS, _TRIG_SIN)
             return True, c2, s2
         c2, s2 = self._c2[:n], self._s2[:n]
         with numba_threads(self.nthreads):
             _cos_sin(self.angle2[k], self.gamma[k], c2, s2, _TRIG_COS, _TRIG_SIN)
         return True, c2, s2
 
-    def _grad_arrays(self, k, span=slice(None)):
-        """(gx, gy, grad) of the samples `span` of chunk k (the offsets, see
-        `offsets`), in the order of the kernels' arguments."""
+    def _grad_arrays(self, k):
+        """(gx, gy, grad) of chunk k (the offsets, see `offsets`), in the
+        order of the kernels' arguments."""
         if not self.grad:
             return self._dummy, self._dummy, 0
-        return self.gx[k][span], self.gy[k][span], self.grad
+        return self.gx[k], self.gy[k], self.grad
 
     def _filter(self, t, k, single, slot=None):
         """N^-1 t for chunk k: irfft(rfft(t) * w) on an FFT of length m >= t.size
@@ -2603,19 +2563,17 @@ class GLS:
         pool = self._workers(nw)
         private = isinstance(buf, _RankSum) and nw * buf.map.nbytes <= _PRIVATE_MAPS_BYTES
         if private:
-            if self._plan is None:  # the same at every product
-                sizes = [self._nfft[k] for k in ks]
-                batches, tail = _worker_batches(sizes, nw, True)
-                if tail and not all(self._splittable(ks[i]) for i in tail):
-                    batches, tail = _worker_batches(sizes, nw, False)
-                self._plan = [[ks[i] for i in b] for b in batches], [ks[i] for i in tail]
-            batches, tail = self._plan
+            # Preserve deterministic largest-first assignment and input order.
+            batches = [[] for _ in range(nw)]
+            loads = [(0, j) for j in range(nw)]
+            for k in sorted(ks, key=lambda k: -self._nfft[k]):
+                load, j = heapq.heappop(loads)
+                batches[j].append(k)
+                heapq.heappush(loads, (load + self._nfft[k], j))
+            batches = [sorted(batch) for batch in batches]
         else:
-            batches, tail = [ks[j::nw] for j in range(nw)], []
-        # the buffers of worker j also hold the j-th chunk of the tail
-        held = [batch + tail[j : j + 1] for j, batch in enumerate(batches)]
-        pieces = self._tail_pieces(tail, nw)
-        for j, batch in enumerate(held):
+            batches = [ks[j::nw] for j in range(nw)]
+        for j, batch in enumerate(batches):
             nmax = max(self.ip[k].size for k in batch)
             if len(self._slots) <= j:
                 self._slots.append(dict(fft={}))
@@ -2628,11 +2586,9 @@ class GLS:
         if private and (self._maps is None or self._maps.shape[0] < nw):
             self._maps = _aligned_zeros((nw, *buf.map.shape))  # zeroed again by _reduce_maps
             self._touched = np.zeros((nw, -(-self.nobs // _BLOCK)), bool)
-            for j, batch in enumerate(held):  # the chunks of each worker are the same at every product
+            for j, batch in enumerate(batches):  # the batches are the same at every product
                 for k in batch:
                     _touched_blocks(self.ip[k], self.nobs, self._touched[j])
-                for i, span in pieces[j]:
-                    _touched_blocks(self.ip[tail[i]][span], self.nobs, self._touched[j])
         flag = self._locbuf[: self.nflag]  # disjoint labels for each chunk
         for j, slot in enumerate(slots):
             slot["times"] = {}
@@ -2668,15 +2624,11 @@ class GLS:
             # Give each worker a fixed set of chunks and preserve their input
             # order. Largest-first greedy assignment balances heterogeneous
             # FFT lengths without allocating a private map for every chunk.
-            todo = held if v is None else batches  # P^T N^-1 tod: once, on whole chunks
-
             def work_batch(j):
-                for k in todo[j]:
+                for k in batches[j]:
                     work((k, slots[j]))
 
             list(pool.map(work_batch, range(nw)))
-            if tail and v is not None:
-                self._apply_tail(tail, pieces, v, loc, single, slots, whole, flag)
             _reduce_maps(self._maps, self._touched, buf.map)
         else:
             for i in range(0, len(ks), nw):  # the groups of _round_groups: one set of rounds each
@@ -2694,66 +2646,9 @@ class GLS:
             for name, dt in slot["times"].items():
                 self._tm[f"of which workers (thread-s): {name}"] = self._tm.get(f"of which workers (thread-s): {name}", 0.0) + dt
 
-    def _splittable(self, k):
-        """Whether the samples of chunk k can be split among threads: without
-        cuts, and with one flagged sample per unknown (P^T adds to them in place)."""
-        p = self.ip[k]
-        p = p[p >= self.nobs]
-        return not self._cuts[k].size and (not p.size or np.bincount(p - p.min()).max() == 1)
-
-    def _tail_pieces(self, tail, nw):
-        """The samples of the chunks `tail` in nw equal parts, one per worker:
-        lists of (j, slice), samples of tail[j]."""
-        ends = np.cumsum([0] + [self.ip[k].size for k in tail]).tolist()
-        cuts = [w * ends[-1] // nw for w in range(nw + 1)]
-        return [[(j, slice(max(a, lo) - lo, min(b, hi) - lo)) for j, (lo, hi) in enumerate(zip(ends, ends[1:]))
-                 if max(a, lo) < min(b, hi)] for a, b in zip(cuts, cuts[1:])]
-
-    def _apply_tail(self, tail, pieces, v, loc, single, slots, whole, flag):
-        """The chunks `tail` (fewer than the workers) of _apply_chunks, for
-        P^T N^-1 P v: all the workers compute P v, then one FFT per chunk
-        (single-threaded), then all of them T^T and P^T. Worker w does the
-        samples pieces[w] at every product, into its own map and amplitudes: the
-        sums do not depend on the timing."""
-        pool = self._workers(len(slots))
-        filtered = [None] * len(tail)
-
-        def forward(w):
-            times = slots[w]["times"]
-            for j, span in pieces[w]:
-                t0 = time.perf_counter()
-                pol, c2, s2 = self._pol_arrays(tail[j], slots[j], span)
-                t1 = time.perf_counter()
-                self._chunk_tod(tail[j], v, None, loc, c2, s2, pol, slots[j], span, times)
-                times["angles"] = times.get("angles", 0.0) + t1 - t0
-                times["P and templates"] = times.get("P and templates", 0.0) + time.perf_counter() - t1
-
-        def fft(j):
-            t0, times = time.perf_counter(), slots[j]["times"]
-            filtered[j] = self._filter(slots[j]["t"][: self.ip[tail[j]].size], tail[j], single, slots[j])
-            times["N^-1 (FFTs)"] = times.get("N^-1 (FFTs)", 0.0) + time.perf_counter() - t0
-
-        def back(w):
-            slot = slots[w]
-            times = slot["times"]
-            for j, span in pieces[w]:
-                k, f, n = tail[j], filtered[j][span], self.ip[tail[j]].size
-                c2, s2 = (slots[j]["c2"][:n][span], slots[j]["s2"][:n][span]) if self.pol else (self._dummy, self._dummy)
-                t0 = time.perf_counter()
-                self._template_back(k, f, slot["loc"], slot["sh"], serial=True, times=times, span=span)
-                t1 = time.perf_counter()
-                _backproject_1(self.ip[k][span], f, c2, s2, self.pol, *self._grad_arrays(k, span), whole, slot["map"], flag)
-                times["templates T^T"] = times.get("templates T^T", 0.0) + t1 - t0
-                times["P^T"] = times.get("P^T", 0.0) + time.perf_counter() - t1
-
-        list(pool.map(forward, range(len(slots))))
-        list(pool.map(fft, range(len(tail))))
-        list(pool.map(back, range(len(slots))))
-
-    def _chunk_tod(self, k, v, tod, loc, c2, s2, pol, slot=None, span=slice(None), times=None):
+    def _chunk_tod(self, k, v, tod, loc, c2, s2, pol, slot=None):
         """P v, or chunk TOD (marginalized flags set to 0, gap fills kept);
-        with a chunk worker's `slot`, in its buffer and single-threaded (for P v
-        on a chunk without cuts, only the samples `span`, those of c2 and s2)."""
+        with a chunk worker's `slot`, in its buffer and single-threaded."""
         ip = self.ip[k]
         if v is None:
             t = np.asarray(tod[k], dtype=float)
@@ -2762,19 +2657,19 @@ class GLS:
             if self.nflag and not self._use_flagged_tod:  # the TOD of flagged samples is not used (it may be NaN)
                 t = np.where(((ip < 0) & (ip != EXCLUDED)) | (ip >= self.nobs), 0.0, t)
             return t
-        t = np.empty(ip.size) if slot is None else slot["t"][: ip.size][span]
-        (_project if slot is None else _project_1)(ip[span], self._full, c2, s2, pol, *self._grad_arrays(k, span), loc, t)
+        t = np.empty(ip.size) if slot is None else slot["t"][: ip.size]
+        (_project if slot is None else _project_1)(ip, self._full, c2, s2, pol, *self._grad_arrays(k), loc, t)
         if self._cuts[k].size:
             _cut_project(self._cuts[k], loc, t)
         serial = slot is not None
-        times = slot["times"] if serial and times is None else times
+        times = slot["times"] if serial else None
         for values, labels in self._tmpl[k]:
             t0 = time.perf_counter()
-            _template_add(t, *_template_span(values, labels, span), loc[self.nflag : self.nflag + self.namp], serial)
+            _template_add(t, values, labels, loc[self.nflag : self.nflag + self.namp], serial)
             _tick(times, "T a", "local", values, labels, t0)
         for values, labels in self._shared[k]:
             t0 = time.perf_counter()
-            _template_add(t, *_template_span(values, labels, span), self._shv, serial)
+            _template_add(t, values, labels, self._shv, serial)
             _tick(times, "T a", "shared", values, labels, t0)
         return t
 
