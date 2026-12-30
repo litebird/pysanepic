@@ -61,6 +61,37 @@ def test_chunk_workers_repeat_with_different_completion_order(monkeypatch, priva
         np.testing.assert_array_equal(repeated, ref)
 
 
+@pytest.mark.parametrize("order", [0, 2])
+def test_samples_shared_by_threads(monkeypatch, order):
+    """Without private accumulators (over their budgets) the threads share the
+    samples of each chunk by pixels: the coverage and P^T are those of one
+    thread bit by bit, with flagged and excluded samples."""
+    import pysanepic.gls as kernels
+    from pysanepic import GLS
+    from pysanepic.gls import EXCLUDED
+
+    rng = np.random.default_rng(17)
+    nc, ns, npix = 5, 70_000, 500  # chunks long enough for a sort in parallel
+    pix = (npix * rng.random((nc, ns)) ** 3).astype(np.int32)  # uneven hits
+    pix[:, 1000:1500] = -1 - np.arange(500)
+    pix[:, 30_000:30_100] = EXCLUDED
+    psi = rng.uniform(0, np.pi, (nc, ns))
+    offsets = tuple(rng.uniform(-0.5, 0.5, (nc, ns)) for _ in range(2)) if order else None
+    monkeypatch.setattr(kernels, "_PRIVATE_MAPS_BYTES", 0)
+    monkeypatch.setattr(kernels, "_COVERAGE_BYTES", 0)
+    res = []
+    for n in (1, 2, 3):
+        g = GLS(pix, psi, np.ones((nc, ns // 2 + 1)), nthreads=n, offsets=offsets, subpixel_order=order)
+        v = np.random.default_rng(3).normal(size=g._nsky + g.nflag)
+        res.append((g._cov, g._apply(v, exact=True)))
+        assert bool(g._orders) == (n > 1)
+        g._free()
+        assert not g._orders
+    for cov, x in res[1:]:
+        np.testing.assert_array_equal(cov, res[0][0])
+        np.testing.assert_array_equal(x, res[0][1])
+
+
 def test_resolve_nthreads(monkeypatch):
     monkeypatch.delenv("OMP_NUM_THREADS", raising=False)
     assert resolve_nthreads() == 1  # default: one thread per process, as litebird_sim

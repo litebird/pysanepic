@@ -538,13 +538,15 @@ def test_node_shared_map():
     first = world.rank * (world.rank - 1) // 2
     mine = slice(first, first + max(world.rank, world.size == 1))  # rank r has r chunks: rank 0 none
     ms = GLS(pix, psi, w, min_pol_rcond=0.0).solve(tod, tol=1e-20)[0] if world.rank == 0 else None
-    for fake in (lambda r: r % 2, lambda r: r):
+    # full_maps "rank": the maps of the ranks of a node summed in shared memory, then those of the nodes
+    for fake, full_maps in ((lambda r: r % 2, "node"), (lambda r: r, "node"), (lambda r: r % 2, "rank"), (lambda r: 0, "rank")):
         comm = world.Dup()  # a new communicator: not the cached Node of COMM_WORLD
         nodemod._TEST_NODE = fake
         try:
-            g = GLS(pix[mine], psi[mine], w[mine], comm=comm, min_pol_rcond=0.0, full_maps="node")
+            g = GLS(pix[mine], psi[mine], w[mine], comm=comm, min_pol_rcond=0.0, full_maps=full_maps)
             m, _ = g.solve(tod[mine], tol=1e-20)
             nd = g._node
+            assert "ranks" not in nd._wins  # freed after the solve
             # the node's ranks own consecutive slots of pixels
             assert nd.comm.allgather(nd.pixels.rank) == list(range(nd.first, nd.first + nd.comm.size))
             # one map per node: what its rank 0 writes, the others read

@@ -1884,11 +1884,15 @@ class GLS:
         del blocks
 
     def _choose_full_maps(self, full_maps):
-        """(maps per node, description) for GLS.full_maps (collective with MPI)."""
+        """(maps per node, description) for GLS.full_maps (collective with MPI);
+        sets _shared_maps: the maps of the ranks are in shared memory (_node_sum),
+        on every node if one has several ranks."""
+        self._shared_maps = False
         if self.comm is None:
             return False, "rank (no MPI)"
         several = max(self.comm.allgather(self._node.comm.size)) > 1  # else nothing to share
         node = several and full_maps == "node"
+        self._shared_maps = several and not node
         return node, f"{'node' if node else 'rank'} ({full_maps}{'' if several else ', one rank per node'})"
 
     @abort_on_error
@@ -2472,7 +2476,7 @@ class GLS:
         maps = None
         if self._node_maps:
             self._buf = None
-        elif self._node is not None and self._node.comm.size > 1:  # fetched at each product, as in _set_full
+        elif self._shared_maps:  # fetched at each product, as in _set_full
             n = self._node.comm.size
             maps = self._node.work("ranks", n * self.nobs * self.ncomp).reshape(n, self.nobs, self.ncomp)
             self._buf = maps[self._node.comm.rank]

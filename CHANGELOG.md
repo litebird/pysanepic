@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- Faster map-making with calibration, templates and `subpixel_order`, with the
+  same results within the PCG tolerance:
+  - the maps (the binned sky model, the hits, the sub-pixel conversion) are
+    made for the last solve only, not at every calibration iteration;
+  - the second calibration iteration starts from the first one also when the
+    last pixel hit changes (partial sky) and for the flagged samples;
+  - in the GLS setup, the coverage in threads also when an accumulator is
+    larger than the budget (nside 512 with `subpixel_order=2`: it was one
+    thread) and no serial interpolation of N^-1 for each run of flagged samples;
+  - in the PCG, no serial copies of the vectors, the sum over the processes of a
+    node in shared memory, and P^T without private maps (many threads) on
+    lists of the samples of each thread;
+  - the sub-pixel terms of the gain template in threads.
+  With `verbose`, the time of the maps is printed after the table of the last
+  solve.
+
 - New `flag_method="inpaint"`: each run of flagged samples of a chunk gets
   one intensity-only unknown and is inpainted like the margins, in the same CG
   (the conditional mean of the noise given the other samples), at the first

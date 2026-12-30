@@ -12,8 +12,10 @@ the mask only there. In each application of $P^T N^{-1} P$:
 
 1. every process projects the full search direction on its samples ($P$),
    applies $N^{-1}$ and accumulates $P^T$ in a full-size map;
-2. a **reduce-scatter** sums these maps over the processes and delivers to
-   each one only its own pixels, where the PCG algebra is done;
+2. these maps are summed over the processes and each one takes only its own
+   pixels, where the PCG algebra is done: the processes of a node have them
+   in shared memory and each one sums a part of the pixels with its threads,
+   then a **reduce-scatter** sums the nodes;
 3. an **allgather** rebuilds the full search direction on every process for
    the next $P$.
 
@@ -65,20 +67,25 @@ process) the PCG went from 990 to 370 s, the GLS from 1470 to 850 s. With
 templates, GLS setup, PCG, maps).
 
 The private maps are used if all of them fit in 4 GB (nside 512: 75 MB per
-thread); otherwise, and with one chunk or one thread, each chunk is
-processed by all the threads: in $P^T$ each thread owns a range of pixels,
-chosen so that the ranges hold the same number of this process's samples,
-reads the pixel indices of the whole chunk but adds only the samples of its
-own pixels, so the threads share one map without races. Chunks of a
-`DetectorGroup` (common modes) are always processed this way.
+thread, 200 MB with `subpixel_order=2`); only the blocks of pixels hit by each
+thread are summed. Otherwise the threads share one map: for $P^T$ the samples
+of each chunk are listed by pixels once per solve (4 bytes per sample), and each
+thread adds those of its own pixels. With one chunk or one thread, and for the
+chunks of a `DetectorGroup` (common modes), each chunk is processed by all the
+threads: each one reads all the pixel indices of the chunk and adds only the
+samples of its own range of pixels.
 
-During setup, coverage uses at most 8 workers and a separate budget of
-512 MiB per process for their full-sky accumulators (56 bytes per pixel
-each). At least one accumulator is required even if it exceeds the budget.
-Workers are summed in place into the first accumulator; the others are
-released, without allocating another full coverage array. At high nside
-this reduces coverage parallelism to limit memory. Different worker counts
-can change the grouping of floating-point sums.
+The chunks are the unit of work of the threads: with 12 chunks and 7 threads two
+threads wait while the others process their second chunk (14% of the thread
+time of the product). A number of chunks per process that is a multiple of
+the threads, or much larger, avoids it.
+
+During setup, the coverage uses up to 8 workers, each with its full-sky
+accumulator (56 bytes per pixel, 296 with `subpixel_order=2`), if they fit in
+512 MiB per process. Otherwise there is one accumulator for all the threads,
+which share the samples of each chunk by pixels: the same sums as one
+thread, bit by bit. Different worker counts below the budget can change the
+grouping of floating-point sums.
 
 ### Full maps per process or per node
 
