@@ -1821,29 +1821,17 @@ def _mask_unsolved_pol(fit, sol, verbose):
 
     fit.mask_gain = cut(fit.mask_gain)
     fit.masks = {k: cut(m) for k, m in fit.masks.items()}
-    fit.flagged = _flag_values(gls, sol.m, sol.info["flags"], out)
+    fit.flagged = _flag_values(gls, sol.info["flags"])
     fit.gls = fit.flags0 = None
 
 
-def _flag_values(gls, m, flags, out):
-    """The solution (m, flags) of `gls` at its flagged samples and at those in
-    the pixels `out` (bool, npix), which the next GLS flags as well: per chunk
-    (samples, chunk length, values), the start of the unknowns of the next one
-    (_start). For the samples in `out`, the intensity of their pixel."""
-    if not gls.nflag:
-        flags = np.zeros(0)
+def _flag_values(gls, flags):
+    """The unknowns `flags` of the flagged samples of `gls` by sample, per chunk
+    (samples, chunk length, values): the start of those of the next GLS (_start)."""
     values = []
     for ip in gls.ip:
-        old = ip >= gls.nobs
-        new = np.zeros(ip.size, bool)
-        sky = (ip >= 0) & (ip < min(out.size, gls.nobs))
-        new[sky] = out[ip[sky]]
-        t = np.flatnonzero(old | new).astype(np.int32)
-        p, isflag = ip[t], old[t]
-        v = np.empty(t.size)
-        v[isflag] = flags[p[isflag] - gls.nobs]
-        v[~isflag] = m[0, p[~isflag]]
-        values.append((t, ip.size, v))
+        t = np.flatnonzero(ip >= gls.nobs).astype(np.int32) if gls.nflag else np.zeros(0, np.int32)
+        values.append((t, ip.size, flags[ip[t] - gls.nobs]))
     return values
 
 
@@ -1851,7 +1839,9 @@ def _start(fit, gls, npix):
     """(x0, flags0): the start of the solve of `gls`, a new GLS, from the
     solution of the previous calibration iteration (None: 0). The map also if
     the last pixel hit is another one (e.g. pixels left out of the fits); the
-    flagged samples from their values in fit.flagged, if the chunks are the same."""
+    flagged samples from their values in fit.flagged, if the chunks are the
+    same (0 for the samples flagged now: the unknown, with their TOD taken as
+    0, is minus the noise expected from the other samples, mostly white)."""
     x0, flags0 = fit.x0, None
     if x0 is not None and x0.shape[0] != gls.ncomp:
         x0 = None
