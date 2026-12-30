@@ -732,8 +732,8 @@ _project_1, _add_template_1, _add_scaled_1, _add_columns_1, _cos_sin_1, _backpro
 _PRIVATE_MAPS_BYTES = 4e9
 _ROUND_BYTES = 2**29  # a map per node, one thread: the chunks of a set of rounds of P^T (see GLS._round_groups)
 
-# Coverage accumulators are larger than I/Q/U maps (7 float64 columns).
-# Keep at least one, even when a single full-sky accumulator exceeds the budget.
+# Coverage accumulators are larger than I/Q/U maps (7 float64 columns, 37 with
+# the sub-pixel terms of order 2). Above this budget, one for all the threads.
 _COVERAGE_BYTES = 512 * 1024**2
 
 
@@ -785,6 +785,18 @@ def _mul(out, a, b):
     """out = a b."""
     for i in numba.prange(out.size):
         out[i] = a[i] * b[i]
+
+
+@numba.njit(parallel=True, cache=True)
+def _apply_blocks(M, r, out):
+    """out[:, p] = M[p] r[:, p] for the blocks M (npix, k, k) of the pixels, r and out (k, npix)."""
+    k = M.shape[1]
+    for p in numba.prange(M.shape[0]):
+        for i in range(k):
+            s = 0.0
+            for j in range(k):
+                s += M[p, i, j] * r[j, p]
+            out[i, p] = s
 
 
 @numba.njit(nogil=True, cache=True)
@@ -856,6 +868,26 @@ def _coverage_sel(ip, c2, s2, pol, gx, gy, grad, idx, edges, out, scale):
                     for b in range(max(a, 1), n):
                         out[p, col] += scale * w[a] * w[b]
                         col += 1
+
+
+@numba.njit(parallel=True, cache=True)
+def _coverage_order(ip, c2, s2, pol, gx, gy, grad, order, bounds, out, scale):
+    """_coverage of the samples `order` (see _slab_order), thread th on
+    order[bounds[th] : bounds[th + 1]]: the threads have different pixels, and
+    each pixel its samples in time order, so the sums are those of _coverage."""
+    for th in numba.prange(bounds.size - 1):
+        w = np.empty(8)
+        for i in order[bounds[th] : bounds[th + 1]]:
+            p = ip[i]
+            out[p, 0] += scale
+            n = _weights(i, c2, s2, pol, gx, gy, grad, w)
+            if pol and w[1] * w[1] + w[2] * w[2] > 0.25:
+                out[p, 1] += scale
+            col = 2
+            for a in range(n):
+                for b in range(max(a, 1), n):
+                    out[p, col] += scale * w[a] * w[b]
+                    col += 1
 
 
 def _pixel_order(ip, npix):
@@ -1931,10 +1963,13 @@ class GLS:
         """The coverage (nobs, _ncov) of this rank's chunks (see _coverage), each
         chunk k counted scale[k] times (None: once): the chunks in parallel,
         worker j on chunks j, j + nw, ... into its own array, summed in place
-        in a fixed order. At most 8 workers, limited by _COVERAGE_BYTES (8
-        _ncov bytes per pixel each, at least one array)."""
-        max_workers = max(1, _COVERAGE_BYTES // max(8 * self._ncov * self.nobs, 1))
-        nw = min(self.nthreads, len(self.ip), 8, max_workers)
+        in a fixed order. At most 8 workers; if their arrays (8 _ncov bytes
+        per pixel each) are more than _COVERAGE_BYTES, one array and one
+        chunk at a time instead, its samples grouped by pixels and shared by
+        the threads (nside 512 with subpixel_order 2: 0.9 GB per array)."""
+        nw = min(self.nthreads, len(self.ip), 8)
+        if nw * 8 * self._ncov * self.nobs > _COVERAGE_BYTES and self.nthreads > 1:
+            return self._ordered_coverage(scale)
         # Separate allocations: returning covs[0] must not retain the others.
         covs = [np.zeros((self.nobs, self._ncov)) for _ in range(max(nw, 1))]
         dtype = self._c2.dtype if self.pol else np.float32
@@ -1953,6 +1988,23 @@ class GLS:
         for cov in covs[1:]:
             covs[0] += cov
         return covs[0]
+
+    def _ordered_coverage(self, scale):
+        """_chunk_coverage with one array, the same for any number of threads:
+        the samples of each chunk in slabs of pixels (_slab_order), in as many
+        runs of slabs with about the same number of samples as the threads."""
+        out = np.zeros((self.nobs, self._ncov))
+        nt = min(self.nthreads, numba.config.NUMBA_NUM_THREADS)
+        with numba_threads(self.nthreads):
+            for k, ip in enumerate(self.ip):
+                _, c2, s2 = self._pol_arrays(k)
+                nslab = min(32 * nt, max(self.nobs, 1))
+                order, starts = _slab_order(ip, self.nobs, nslab)
+                n = starts[nslab]  # after them, the flagged samples
+                bounds = starts[np.searchsorted(starts[: nslab + 1], n * np.arange(nt + 1) // nt)]
+                _coverage_order(ip, c2, s2, self.pol, *self._grad_arrays(k), order, bounds, out,
+                                1.0 if scale is None else float(scale[k]))
+        return out
 
     def _workers(self, nw):
         """The thread pool of the chunk workers, with at least `nw` threads."""
@@ -2037,14 +2089,18 @@ class GLS:
         angle-coverage matrix, for I and the gradient the spread of the
         offsets; `scaled`: of the block scaled to a unit diagonal."""
         rcond = np.zeros(self.nloc)
-        M = self._white(cov, seen)[:, comps][:, :, comps]
+        M = np.empty((np.count_nonzero(seen), len(comps), len(comps)))
+        for a, i in enumerate(comps):  # as _white, of these components only
+            for b, j in enumerate(comps[a:], a):
+                t = i * self.ncomp - i * (i - 1) // 2 + j - i  # in the upper triangle
+                M[:, a, b] = M[:, b, a] = cov[seen, t + 1 if t else 0]
         if scaled:
             d = np.sqrt(np.einsum("nii->ni", M))
             with np.errstate(divide="ignore", invalid="ignore"):
                 M = np.nan_to_num(M / d[:, :, None] / d[:, None, :])
         out = np.empty(len(M))
         with numba_threads(self.nthreads):
-            _sym_rcond(np.ascontiguousarray(M), out)
+            _sym_rcond(M, out)
         rcond[seen] = out
         return rcond
 
@@ -2076,7 +2132,10 @@ class GLS:
     def _apply_precond(self, r):
         if self.precond.ndim == 2:
             return self.precond * r
-        return np.einsum("pij,jp->ip", self.precond, r)
+        out = np.empty_like(r)
+        with numba_threads(self.nthreads):
+            _apply_blocks(self.precond, r, out)
+        return out
 
     def _scatter_sum(self, full, by_column=False):
         """Sum a full (nobs, k) array over ranks; return this rank's pixels (nloc, k).
@@ -2511,7 +2570,9 @@ class GLS:
             key = id(w), m, n
             if key not in cache:
                 w = np.asarray(w, dtype=float)
-                spectrum = np.interp(np.arange(1, n + 1) * (m / (2.0 * (n + 1))), np.arange(w.size), w)
+                f = np.arange(1, n + 1) * (m / (2.0 * (n + 1)))  # np.interp on the grid 0, 1, ..., without reading all of w
+                i = np.minimum(f.astype(np.int64), w.size - 2)
+                spectrum = w[i] + (w[i + 1] - w[i]) * (f - i)
                 cache[key] = (1.0 / spectrum).astype(np.float32) if np.all(spectrum > 0) else None
             if cache[key] is not None:  # else the diagonal of _locprec
                 buckets.setdefault(n, []).append((a, cache[key]))
