@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- New `hwpss_templates` and `hwpss_tods`: templates of the HWP synchronous
+  signal, cos and sin of the harmonics of the HWP angle, with amplitudes per
+  `DetectorData` and period, drifting linearly in each period (`drift`).
+  New `Template(unsolved_pol=True)`, which they use: the template is applied
+  also to the samples in pixels whose Q/U are not solved, instead of leaving
+  its signal in their TOD (for `GLS`, a fourth element True in the entry of
+  `templates`).
+
 - New `flag_method="inpaint"`: each run of flagged samples of a chunk gets
   one intensity-only unknown and is inpainted like the margins, in the same CG
   (the conditional mean of the noise given the other samples), at the first

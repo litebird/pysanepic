@@ -6,7 +6,7 @@ beams, the TOD of each detector) to pass to :func:`~pysanepic.make_maps`,
 with the constraints (sum_zero) that their degeneracies with the maps need;
 :func:`beam_parameters` turns the fitted amplitudes into beam parameters.
 :func:`blm_templates`: the asymmetries of beams known as alm, as a fixed
-template.
+template. :func:`hwpss_templates`: the signal synchronous with the HWP.
 See the documentation (Templates) for what the amplitudes are.
 """
 
@@ -16,7 +16,7 @@ import ducc0
 import healpy as hp
 import numpy as np
 
-from .mapmaker import Template, _model
+from .mapmaker import Template, _model, _periods
 
 BEAM_NAMES = ("offset_x", "offset_y", "ell_plus", "ell_cross")
 
@@ -326,6 +326,87 @@ def blm_templates(data, sky_alm, blms, coordinates, *, model_bl=None, name="beam
         del inter
     out = [dataclasses.replace(d, templates={**(d.templates or {}), name: tods[i]}) for i, d in enumerate(data)]
     return out, {name: Template(fixed=True)}
+
+
+def _hwpss_harmonics(harmonics):
+    """`harmonics` as a tuple of ints, checked."""
+    out = tuple(harmonics)
+    if not out or any(n != int(n) or n < 1 for n in out) or len(set(out)) != len(out):
+        raise ValueError(f"hwpss: harmonics must be different integers >= 1, not {out}")
+    return tuple(int(n) for n in out)
+
+
+def hwpss_tods(d, *, harmonics=(1, 2, 3, 4), period_s=np.inf, drift=True):
+    """The templates of the HWP synchronous signal of one DetectorData, as TODs.
+
+    With chi the HWP angle (d.hwp_angle), harmonic n has cos(n chi) and
+    sin(n chi) and, with `drift`, the same times x, which goes linearly from
+    -1 to 1 between the first and the last sample of each period of
+    `period_s`: the amplitudes without drift are those at the middle of the
+    period, those of the drift their change from the middle to the end. x is
+    centred so that the two are nearly uncorrelated. `period_s` must be that
+    of the Templates (see :func:`hwpss_templates`), counted from the first
+    sample of d (inf: one period).
+
+    Returns {"hwpss1_cos", "hwpss1_sin", "hwpss1_cos_drift",
+    "hwpss1_sin_drift", ...: array like d.tod}.
+    """
+    harmonics = _hwpss_harmonics(harmonics)
+    if d.hwp_angle is None:
+        raise ValueError("hwpss_tods: the DetectorData has no hwp_angle")
+    if not period_s > 0:
+        raise ValueError("hwpss_tods: period_s must be > 0")
+    chi = np.asarray(d.hwp_angle, dtype=float)
+    if drift:
+        p = _periods(chi.size, d.sampling_rate_hz, period_s)
+        size = np.bincount(p)  # the last period can be shorter
+        first = np.cumsum(size) - size
+        x = 2 * (np.arange(chi.size) - first[p]) / np.maximum(size[p] - 1, 1) - (size[p] > 1)
+    out = {}
+    for n in harmonics:
+        waves = {"cos": np.cos(n * chi), "sin": np.sin(n * chi)}
+        out.update({f"hwpss{n}_{k}": w for k, w in waves.items()})
+        if drift:
+            out.update({f"hwpss{n}_{k}_drift": x * w for k, w in waves.items()})
+    return out
+
+
+def hwpss_templates(data, *, harmonics=(1, 2, 3, 4), period_s=np.inf, drift=True, mask=None):
+    """The HWP synchronous signal (HWPSS) of all the DetectorData, a harmonic
+    series in the HWP angle chi with amplitudes drifting linearly in time
+    (see :func:`hwpss_tods`):
+
+    sum_n (A_n + x C_n) cos(n chi) + (B_n + x D_n) sin(n chi).
+
+    One set of amplitudes per DetectorData and period of `period_s` [s] (inf,
+    the default: one per DetectorData), local to each MPI process. `drift`
+    False: constant amplitudes in each period. mask: as in Template.
+
+    Returns (data, templates): the DetectorData as a list, with the TODs added
+    to their `templates`, and {name: Template} for make_maps, with the names
+    of hwpss_tods. The TODs are computed here and kept in memory (4 per
+    harmonic, 2 without drift), once for the DetectorData sharing the same
+    hwp_angle array; with a generator, use hwpss_tods.
+
+    The Templates have unsolved_pol=True: they are applied also to the samples
+    in pixels whose Q/U are not solved, where the HWPSS would otherwise stay
+    in the TOD and spread to other pixels through the 1/f weights.
+    """
+    harmonics = _hwpss_harmonics(harmonics)
+    data = list(data)
+    done, out = {}, []
+    for d in data:
+        key = (id(d.hwp_angle), d.sampling_rate_hz)
+        if key not in done:
+            done[key] = hwpss_tods(d, harmonics=harmonics, period_s=period_s, drift=drift)
+        tods, old = done[key], d.templates or {}
+        if set(old) & set(tods):
+            raise ValueError(f"hwpss_templates: DetectorData.templates already has {sorted(set(old) & set(tods))}")
+        out.append(dataclasses.replace(d, templates={**old, **tods}))
+    kinds = ("cos", "sin", "cos_drift", "sin_drift") if drift else ("cos", "sin")
+    # from the harmonics, not from the data: the same on a process without data
+    return out, {f"hwpss{n}_{k}": Template(period_s=period_s, mask=mask, unsolved_pol=True)
+                 for n in harmonics for k in kinds}
 
 
 def beam_parameters(result, templates, sigma=None, fwhm="fwhm"):

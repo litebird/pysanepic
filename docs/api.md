@@ -62,6 +62,10 @@
 
 .. autofunction:: pysanepic.blm_tods
 
+.. autofunction:: pysanepic.hwpss_templates
+
+.. autofunction:: pysanepic.hwpss_tods
+
 .. autoclass:: pysanepic.MapResult
    :no-members:
 ```
