@@ -1422,7 +1422,7 @@ def make_maps(data, nside, coordinates="G", params=None, comm=None, nthreads=Non
             raise ValueError("GLSParameters.pad_iterations is not implemented with calibration, sky_model or templates")
         return _make_maps_pad_iterations(data, nside, coordinates, params, comm, nthreads, verbose)
     if calibration is None and sky is None and not tmpls:
-        return _make_maps(data, nside, coordinates, params, comm, nthreads, verbose)[0]
+        return _make_maps(data, nside, coordinates, params, comm, nthreads, verbose).result()
     data = list(data)
     dets = [d for x in data for d in (x.detectors if isinstance(x, DetectorGroup) else [x])]
     alm = [k for k, x in [("sky_model", sky), *((f"templates[{k!r}].sky", b) for k, b in skies.items())]
@@ -1472,7 +1472,8 @@ def make_maps(data, nside, coordinates="G", params=None, comm=None, nthreads=Non
             if tol == "adaptive":
                 tol = 1e-6 if dg is None else calibration.tol_factor * dg**2
             fit.tol = tol if tol > final_tol else None
-        res = _make_maps(data, nside, coordinates, params, comm, nthreads, verbose, fit)[0]
+        sol = None  # the TOD of the sky model of the previous iteration, freed before the new one
+        sol = _make_maps(data, nside, coordinates, params, comm, nthreads, verbose, fit)
         n_cal += 1
         if calibration is not None:
             dg = amplitudes.dg_max if comm is None else max(comm.allgather(amplitudes.dg_max))
@@ -1484,16 +1485,19 @@ def make_maps(data, nside, coordinates="G", params=None, comm=None, nthreads=Non
                     break
                 loose = False  # converged at the loose tolerance: the next iterations at GLSParameters.tol
             if n_cal == 1 and calibration.n_iter > 1:
-                _mask_unsolved_pol(fit, res, verbose and (comm is None or comm.rank == 0))
-    cov = None
+                _mask_unsolved_pol(fit, sol, verbose and (comm is None or comm.rank == 0))
+    # samples may have been left out of the fits by a mask: the maps are then those of one more solve
+    refit = fit.mask_gain is not None or any(m is not None for m in fit.masks.values())
+    res = None if refit else sol.result()
+    sol = cov = None
     if template_covariance and amplitudes.index:
         p = GLSParameters() if params is None else params
         if calibration is not None and calibration.covariance_fixed_gains and fit.no_gains is not None:
             fit.gls.set_templates(*fit.no_gains)  # collective
         cov = {"labels": amplitudes.labels, "matrix": fit.gls.shared_covariance(tol=p.covariance_tol, maxiter=p.maxiter, verbose=verbose)}
-    if fit.mask_gain is not None or any(m is not None for m in fit.masks.values()):  # samples may have been left out
+    if refit:
         fit.fit, fit.gls, fit.flags0 = False, None, None  # other flags: a new GLS
-        res = _make_maps(data, nside, coordinates, params, comm, nthreads, verbose, fit)[0]
+        res = _make_maps(data, nside, coordinates, params, comm, nthreads, verbose, fit).result()
     res.templates = amplitudes.result_templates()
     res.template_covariance = cov
     res.calibration_iterations = None if calibration is None else n_cal
@@ -1513,12 +1517,12 @@ def _make_maps_pad_iterations(data, nside, coordinates, params, comm, nthreads, 
     PCG iteration is <= tol."""
     data = list(data)
     pad = {"prior": None, "x0": None}
-    res = _make_maps(data, nside, coordinates, params, comm, nthreads, verbose, pad=pad)[0]
+    res = _make_maps(data, nside, coordinates, params, comm, nthreads, verbose, pad=pad).result()
     counts = [res.iterations]
     root = comm is None or comm.rank == 0
     for k in range(params.pad_iterations):
         pad["prior"] = np.where(res.maps == hp.UNSEEN, 0.0, res.maps)
-        new = _make_maps(data, nside, coordinates, params, comm, nthreads, verbose, pad=pad)[0]
+        new = _make_maps(data, nside, coordinates, params, comm, nthreads, verbose, pad=pad).result()
         counts.append(new.iterations)
         if verbose and root:
             seen = (new.maps != hp.UNSEEN) & (res.maps != hp.UNSEEN)
@@ -1786,17 +1790,21 @@ def _mask(mask, nside, name):
     return None if np.all(mask != 0) else mask
 
 
-def _mask_unsolved_pol(fit, res, verbose):
+def _mask_unsolved_pol(fit, sol, verbose):
     """After the first calibration iteration: the samples in pixels whose Q/U
     are not solved are out of every fit (their templates are 0, see
     GLS.set_templates) but in the maps, calibrated with the gains of the
     previous iteration, which slows the iterations down as a mask of the gains
     alone. Leave those pixels out of every mask: the samples are flagged in the
-    next iterations (a new GLS) and back in the final maps. `res` is full on
-    every rank, so all of them take the same decision."""
-    if res.maps.shape[0] == 1:
+    next iterations (a new GLS) and back in the final maps. The mask of the
+    solved components of the GLS is full on every rank, so all of them take
+    the same decision. `sol`: the _Solution of that iteration."""
+    gls, npix = sol.gls, 12 * sol.nside * sol.nside
+    if gls.npol == 1:
         return
-    out = (res.maps[1] == hp.UNSEEN) & (res.hit_map > 0)
+    solved = gls._gathered_mask()[:, :npix]  # labels beyond the map: virtual pixels
+    out = np.zeros(npix, bool)
+    out[: solved.shape[1]] = solved[0] & ~solved[1]  # I is solved in every pixel hit
     if not out.any():
         return
     if verbose:
@@ -2183,15 +2191,15 @@ class _ChunkBuilder:
 
 
 def _make_maps(data, nside, coordinates, params, comm, nthreads, verbose, fit=None, pad=None):
-    """make_maps with the current estimates in `fit` (a _Fit, or None), which
-    are updated; returns (MapResult, GLS). In the calibration iterations after
-    the first, the GLS of the first one is reused (same pixels, flags and
-    chunks): only the TOD and the templates are built."""
+    """Solve make_maps with the current estimates in `fit` (a _Fit, or None),
+    which are updated; returns a _Solution, whose result() makes the maps. In
+    the calibration iterations after the first, the GLS of the first one is
+    reused (same pixels, flags and chunks): only the TOD and the templates
+    are built."""
     params = GLSParameters() if params is None else params
     settings = params._gls_settings(nside)
     nthreads = resolve_nthreads(nthreads)
     npix = 12 * nside * nside
-    npol = 3 if params.pol else 1
     t0 = time.perf_counter()  # the time of each step, with verbose
     chunks = _ChunkBuilder(nside, coordinates, params, comm, nthreads, fit, None if pad is None else pad.get("prior"))
     for j, d in chunks.items(data):  # one detector (or group) at a time: only its pointings are in memory (but a batch)
@@ -2239,6 +2247,7 @@ def _make_maps(data, nside, coordinates, params, comm, nthreads, verbose, fit=No
             gap_iterations = max(comm.allgather(gap_iterations))
     # warm start from the previous calibration iteration (if the pixels are the same)
     x0 = None if fit is None or fit.x0 is None or fit.x0.shape != (gls.ncomp, gls.nobs) else fit.x0
+    flags0 = fit.flags0 if reuse else None  # and of the flagged samples, with the same GLS (same flags)
     if pad is not None and pad.get("x0") is not None:  # pad_iterations: the previous solution, without the
         prev = pad["x0"]  # virtual pixels of the margins (labels >= npix), now without unknowns
         if prev.shape[0] == gls.ncomp and prev.shape[1] >= gls.nobs:
@@ -2246,8 +2255,6 @@ def _make_maps(data, nside, coordinates, params, comm, nthreads, verbose, fit=No
     t2 = time.perf_counter()
     # a looser tolerance in the first calibration iterations (CalibrationParameters.tol), not in the final maps
     tol = fit.tol if fit is not None and fit.fit and fit.tol is not None else params.tol
-    # and of the flagged samples, with the same GLS (same flags)
-    flags0 = fit.flags0 if reuse and fit is not None and fit.fit else None
     reduce = 0.0 if pad is None or pad.get("prior") is None else params.pad_reduce  # not the first solve
     m, info = gls.solve(tod_c, x0=x0, tol=tol, maxiter=params.maxiter, verbose=verbose, flags0=flags0, reduce=reduce,
                         bb=None if pad is None else pad.get("bb"))
@@ -2262,38 +2269,70 @@ def _make_maps(data, nside, coordinates, params, comm, nthreads, verbose, fit=No
         if fit.fit:
             fit.residual = gls._freeze(gls._healpix(m, nside, hp.UNSEEN))
         fit.amplitudes.update(info if fit.fit else None)  # g (1 + dg), a + da, A + dA
-        if fit.sky is not None:  # put back the sky model, as binned from its TOD: the maps of the whole sky
-            bw = params.binned_weights
-            if isinstance(bw, dict):  # every name checked in make_maps
-                bw = np.array([bw[n] for n in chunks.names], dtype=float)
-            m = gls._sum(m, gls.binned(model_c, weights=bw))
-
-    # with full_maps "node", the ranks of a node share the full maps (read-only)
-    hit_map = gls._freeze(gls._healpix(gls.full(gls.hits)[None], nside, 0, masked=False))[0]
-    full = gls._healpix(m, nside, hp.UNSEEN)
-    _subpixel_result(full, npol, params.subpixel_order, nside, nthreads, gls._writer)
-    gls._freeze(full)  # before the views: they inherit read-only
-    maps, gradient, hessian = _subpixel_result(full, npol, params.subpixel_order, nside, nthreads, write=False)
-    if verbose and chunks.rank == 0:
+    t4 = time.perf_counter()
+    verbose = verbose and chunks.rank == 0
+    if verbose:
         setup = f"GLS setup + conditional fill ({gap_iterations} CG iterations at most)" if conditional else "GLS setup"
         steps = [("TOD and templates", t1 - t0, chunks.timings), (setup, t2 - t1, gls.timings),
-                 (f"PCG ({info['iterations']} iterations)", t3 - t2, gls.pcg_timings),
-                 ("maps", time.perf_counter() - t3, None)]
+                 (f"PCG ({info['iterations']} iterations)", t3 - t2, gls.pcg_timings), ("update of the fit", t4 - t3, None)]
         lines = [f"timings (phases of rank 0; full maps per {gls.full_maps_info}):", *_timing_table(steps)]
         print("\n".join(lines), flush=True)
-    return MapResult(
-        maps=maps,
-        hit_map=hit_map,
-        nside=nside,
-        coordinates=coordinates,
-        iterations=info["iterations"],
-        converged=info["converged"],
-        residuals=info["residuals"],
-        gains=None if fit is None else fit.amplitudes.gains,
-        gap_fill_iterations=gap_iterations,
-        gradient=gradient,
-        hessian=hessian,
-    ), gls
+    return _Solution(gls=gls, m=m, info=info, model_tod=model_c if fit is not None and fit.sky is not None else None,
+                     names=chunks.names, gains=None if fit is None else fit.amplitudes.gains,
+                     gap_iterations=gap_iterations, nside=nside, coordinates=coordinates, params=params,
+                     nthreads=nthreads, verbose=verbose)
+
+
+@dataclass
+class _Solution:
+    """A solve of _make_maps, before its maps: the calibration iterations
+    need only the updated _Fit and the mask of the GLS, so make_maps calls
+    result() for the last solve alone. It keeps the TOD of the sky model."""
+
+    gls: GLS
+    m: np.ndarray  # the GLS solution (ncomp, nobs), without the sky model
+    info: dict  # of GLS.solve
+    model_tod: "list | None"  # TOD of the sky model per chunk, or None
+    names: list  # DetectorData.name of each chunk
+    gains: "list | None"
+    gap_iterations: "int | None"
+    nside: int
+    coordinates: Coordinates
+    params: GLSParameters
+    nthreads: int
+    verbose: bool  # on this rank
+
+    def result(self):
+        """The MapResult, with the sky model put back in the maps. Collective with MPI."""
+        t0 = time.perf_counter()
+        gls, m, nside, nthreads = self.gls, self.m, self.nside, self.nthreads
+        npol, order = 3 if self.params.pol else 1, self.params.subpixel_order
+        if self.model_tod is not None:  # as binned from its TOD: the maps of the whole sky
+            bw = self.params.binned_weights
+            if isinstance(bw, dict):  # every name checked in make_maps
+                bw = np.array([bw[n] for n in self.names], dtype=float)
+            m = gls._sum(m, gls.binned(self.model_tod, weights=bw))
+        # with full_maps "node", the ranks of a node share the full maps (read-only)
+        hit_map = gls._freeze(gls._healpix(gls.full(gls.hits)[None], nside, 0, masked=False))[0]
+        full = gls._healpix(m, nside, hp.UNSEEN)
+        _subpixel_result(full, npol, order, nside, nthreads, gls._writer)
+        gls._freeze(full)  # before the views: they inherit read-only
+        maps, gradient, hessian = _subpixel_result(full, npol, order, nside, nthreads, write=False)
+        if self.verbose:
+            print("\n".join(_timing_table([("maps", time.perf_counter() - t0, None)])), flush=True)
+        return MapResult(
+            maps=maps,
+            hit_map=hit_map,
+            nside=nside,
+            coordinates=self.coordinates,
+            iterations=self.info["iterations"],
+            converged=self.info["converged"],
+            residuals=self.info["residuals"],
+            gains=self.gains,
+            gap_fill_iterations=self.gap_iterations,
+            gradient=gradient,
+            hessian=hessian,
+        )
 
 
 def _padded(x, a, b, m, dtype):

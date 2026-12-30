@@ -828,6 +828,55 @@ def test_calibration_unsolved_pol():
     assert seen_qu.sum() < seen_i.sum() / 2 and np.array_equal(seen_i, r.hit_map > 0)
 
 
+@pytest.mark.parametrize("case", ["unsolved", "solved", "gain_tol"])
+def test_maps_of_last_solve_only(monkeypatch, case):
+    """The maps (the binned sky model, the sub-pixel conversion) are made for
+    the last solve alone, and are those of making them at every calibration
+    iteration, also with pixels whose Q/U are not solved: these are found
+    from the mask of the GLS as from the maps."""
+    import pysanepic.mapmaker as mapmaker
+    from pysanepic import CalibrationParameters
+
+    nside = 16 if case == "unsolved" else 8
+    data, _, sky = calibration_data(nside, 60_000, 10.0, 12_000)
+    data = data[:3] if case == "unsolved" else data
+    params = GLSParameters(chunk_s=1200.0, tol=1e-20, subpixel_order=0 if case == "gain_tol" else 1,
+                           **({} if case == "unsolved" else {"min_pol_rcond": 0.0}))
+    kw = dict(coordinates="E", params=params, sky_model=0.9 * sky, nthreads=2,
+              calibration=CalibrationParameters(gain_period_s=1200.0, n_iter=6 if case == "gain_tol" else 3,
+                                                gain_tol=1e-3 if case == "gain_tol" else None))
+    solve, result, mask = mapmaker._make_maps, mapmaker._Solution.result, mapmaker._mask_unsolved_pol
+    calls, cuts = [], []
+
+    def count(self):
+        calls.append(1)
+        return result(self)
+
+    monkeypatch.setattr(mapmaker._Solution, "result", count)
+    res = make_maps(data, nside, **kw)
+    assert len(calls) == 1 and res.calibration_iterations > 1
+
+    def eager(*a, **k):  # the maps at every solve
+        sol = solve(*a, **k)
+        eager.last = result(sol)
+        return sol
+
+    def check(fit, *a):
+        mask(fit, *a)
+        out = (eager.last.maps[1] == hp.UNSEEN) & (eager.last.hit_map > 0)
+        cuts.append(out.sum())
+        assert np.array_equal(out, np.zeros(out.size, bool) if fit.mask_gain is None else ~fit.mask_gain)
+
+    monkeypatch.setattr(mapmaker, "_make_maps", eager)
+    monkeypatch.setattr(mapmaker, "_mask_unsolved_pol", check)
+    ref = make_maps(data, nside, **kw)
+    assert len(cuts) == 1 and (cuts[0] > 0) == (case == "unsolved")
+    assert np.array_equal(res.maps, ref.maps) and np.array_equal(res.hit_map, ref.hit_map)
+    assert all(np.array_equal(a, b) for a, b in zip(res.gains, ref.gains))
+    if params.subpixel_order:
+        assert np.array_equal(res.gradient, ref.gradient)
+
+
 def test_sky_model_sampling():
     """alm interpolated at the pixel centers equal the alm2map maps sampled in
     the pixel (I and Q/U with the polarization angle and efficiency); a
