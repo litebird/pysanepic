@@ -77,8 +77,9 @@ samples of its own range of pixels.
 
 The chunks are the unit of work of the threads: with 12 chunks and 7 threads two
 threads wait while the others process their second chunk (14% of the thread
-time of the product). A number of chunks per process that is a multiple of
-the threads, or much larger, avoids it.
+time of the product). Little is lost: splitting the last chunks among all the
+threads made the PCG only 1% faster on a node of Leonardo (112 cores), where
+the threads are limited by the memory bandwidth.
 
 During setup, the coverage uses up to 8 workers, each with its full-sky
 accumulator (56 bytes per pixel, 296 with `subpixel_order=2`), if they fit in
