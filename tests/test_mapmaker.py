@@ -879,10 +879,11 @@ def test_maps_of_last_solve_only(monkeypatch, case):
 
 def test_warm_start_new_gls(monkeypatch):
     """The GLS made again after the first calibration iteration (samples in
-    pixels without Q/U flagged) and for the final maps start from the previous
-    solution, also if the last pixels hit are not the same (other nobs), with
-    the flagged samples from their values at the same samples: the second
-    solve starts far below |b| and the gains are those of the cold start."""
+    pixels without Q/U flagged) starts from the previous solution, also if the
+    last pixels hit are not the same (other nobs), with the flagged samples
+    from their values at the same samples: the second solve starts far below
+    |b| and the results are those of the cold start. The final maps with
+    another nobs start from 0."""
     import pysanepic.mapmaker as mapmaker
     from pysanepic import GLS, CalibrationParameters
 
@@ -892,7 +893,7 @@ def test_warm_start_new_gls(monkeypatch):
     mask = np.ones(12 * nside**2)
     mask[12 * nside**2 // 2 - 100 : 12 * nside**2 // 2 + 100] = 0
     last = max(d.pointing._pixels_psi_loc(nside, mapmaker._coordinates("E", ""), 1)[0].max() for d in data)
-    mask[last - 5 :] = 0  # the last pixels hit: only in the final GLS
+    mask[last:] = 0  # the last pixel hit: only in the final GLS
     kw = dict(coordinates="E", params=GLSParameters(chunk_s=1200.0, tol=1e-20, angle_dtype=np.float64),
               calibration=CalibrationParameters(gain_period_s=1200.0, n_iter=3, mask=mask))
     solve, first = GLS.solve, []
@@ -906,7 +907,7 @@ def test_warm_start_new_gls(monkeypatch):
     warm = make_maps(data, nside, **kw)
     nobs, r0, _ = zip(*first)
     assert len(first) == 4 and nobs[3] > nobs[0]
-    assert r0[0] == 1.0 and max(r0[1:3]) < 0.1 and r0[3] < 1.0
+    assert r0[0] == 1.0 and max(r0[1:3]) < 0.1 and r0[3] == 1.0
     monkeypatch.setattr(mapmaker, "_flag_values", lambda *a: None)
     monkeypatch.setattr(mapmaker, "_start", lambda *a: (None, None))
     cold = make_maps(data, nside, **kw)

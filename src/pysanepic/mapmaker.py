@@ -1847,8 +1847,8 @@ def _flag_values(gls, flags):
 
 def _start(fit, gls, npix):
     """(x0, flags0): the start of the solve of `gls`, a new GLS, from the
-    solution of the previous calibration iteration (None: 0). The map also if
-    the last pixel hit is another one (e.g. pixels left out of the fits); the
+    solution of the previous calibration iteration (None: 0). In the fits, the
+    map also if the last pixel hit is another one (pixels now left out); the
     flagged samples from their values in fit.flagged, if the chunks are the
     same (0 for the samples flagged now: the unknown, with their TOD taken as
     0, is minus the noise expected from the other samples, mostly white)."""
@@ -1856,7 +1856,9 @@ def _start(fit, gls, npix):
     if x0 is not None and x0.shape[0] != gls.ncomp:
         x0 = None
     elif x0 is not None and x0.shape[1] != gls.nobs:
-        x0 = x0[:, :npix]  # not the virtual pixels, whose labels may have changed
+        # not the virtual pixels, whose labels may have changed; the final maps from 0, as
+        # without calibration (it saves them ~1 iteration, and moves them within the tolerance)
+        x0 = x0[:, :npix] if fit.fit else None
     old, fit.flagged = fit.flagged, None
     if old is not None and gls.nflag and [n for _, n, _ in old] == [ip.size for ip in gls.ip]:
         flags0 = np.zeros(gls.nflag)
