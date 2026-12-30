@@ -24,7 +24,7 @@ import numba
 import numpy as np
 
 from .gls import EXCLUDED, GLS, fast_fft_length, numba_threads, one_over_f_weights, psd_weights, resolve_nthreads, two_angle
-from .gls import _GapFilledTOD, _Timings, _timing_table, _Q2, _TRIG_COS, _TRIG_SIN, _add_pol, _axpy, _calibrated, _fill_columns, _project_iqu, _validate_act_ncoeff
+from .gls import _GapFilledTOD, _Timings, _timing_table, _Q2, _UNSEEN, _TRIG_COS, _TRIG_SIN, _add_pol, _axpy, _calibrated, _fill_columns, _project_iqu, _validate_act_ncoeff
 from .node import abort_on_error, node_of
 from .gapfill import conditional_gap_fill, _validate_gap_solve, _validate_gap_preconditioner
 
@@ -1085,16 +1085,26 @@ def _pixel_offsets(pix, loc, nside, dtype, nthreads):
 _HESSIAN = np.array([2.0, 1.0, 2.0])  # MapResult.hessian / GLS components
 
 
-def _subpixel_tod(sub, pix, gx, gy):
+def _subpixel_tod(sub, pix, gx, gy, nthreads=1):
     """The sub-pixel terms of the TOD from the GLS components `sub` (2 or 5,
     npix) and the offsets (gx, gy) of the samples, UNSEEN as 0: the same
     model as the projection of GLS."""
-    g = sub[:, pix]
-    g[g == hp.UNSEEN] = 0.0
-    tod = g[0] * gx + g[1] * gy
-    if len(sub) > 2:
-        tod += g[2] * (gx * gx - _Q2) + g[3] * gx * gy + g[4] * (gy * gy - _Q2)
+    tod = np.zeros(len(pix))
+    with numba_threads(nthreads):
+        _add_subpixel(tod, sub, pix, gx, gy)
     return tod
+
+
+@numba.njit(parallel=True, cache=True)
+def _add_subpixel(tod, sub, pix, gx, gy):
+    """tod += the sub-pixel terms (see _subpixel_tod)."""
+    n = sub.shape[0]
+    for i in numba.prange(pix.size):
+        p, x, y = pix[i], np.float64(gx[i]), np.float64(gy[i])
+        w = (x, y, x * x - _Q2, x * y, y * y - _Q2)
+        for c in range(n):
+            if sub[c, p] != _UNSEEN:
+                tod[i] += sub[c, p] * w[c]
 
 
 @functools.lru_cache(maxsize=4)
@@ -2097,7 +2107,7 @@ class _ChunkBuilder:
                 with numba_threads(nthreads):
                     _axpy(det.gain, 1.0, _project_maps(fit.residual[:self.npol], pix, angle, d.pol_efficiency, nthreads))
                     if offsets is not None:  # fit.residual is in the GLS form, as _subpixel_tod
-                        _axpy(det.gain, 1.0, _subpixel_tod(fit.residual[self.npol:], pix, *offsets))
+                        _add_subpixel(det.gain, fit.residual[self.npol:], pix, *offsets)
         det.tod = model.calibrated(d, known, gain)
         # masks: samples out of every active fit are flagged; out of some, their templates are 0
         active = [(det.gain, fit.mask_gain)] if det.gain is not None else []
@@ -2510,7 +2520,7 @@ class _TODModel:
         res = self.calibrated(d, self.known(d, j, None, tods)[0], self.gain(d, j))
         res -= _project_maps(self.maps, pix, angle, d.pol_efficiency, nthreads)
         if r.gradient is not None:
-            res -= _subpixel_tod(self.sub, pix, *_pixel_offsets(pix, loc, r.nside, float, nthreads))
+            res -= _subpixel_tod(self.sub, pix, *_pixel_offsets(pix, loc, r.nside, float, nthreads), nthreads)
         return res
 
 
