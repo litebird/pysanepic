@@ -1749,6 +1749,7 @@ class _Fit:
     residual: np.ndarray | None = None  # maps minus sky model of the previous iteration
     x0: np.ndarray | None = None  # the GLS solution of the previous iteration: the start of the next one
     flags0: np.ndarray | None = None  # its unknowns of the flagged samples (this rank), for the reused GLS
+    flagged: list | None = None  # the same by sample (_flag_values), for a new GLS with more flagged samples
     gls: "GLS | None" = None  # the GLS of the fit iterations, reused (same pixels and flags)
     cache: dict | None = None  # with cache_model: DetectorData index -> (sky model TOD, sky template TODs)
     no_gains: tuple | None = None  # the templates and priors of the GLS but the gain templates (covariance_fixed_gains)
@@ -1820,7 +1821,51 @@ def _mask_unsolved_pol(fit, sol, verbose):
 
     fit.mask_gain = cut(fit.mask_gain)
     fit.masks = {k: cut(m) for k, m in fit.masks.items()}
+    fit.flagged = _flag_values(gls, sol.m, sol.info["flags"], out)
     fit.gls = fit.flags0 = None
+
+
+def _flag_values(gls, m, flags, out):
+    """The solution (m, flags) of `gls` at its flagged samples and at those in
+    the pixels `out` (bool, npix), which the next GLS flags as well: per chunk
+    (samples, chunk length, values), the start of the unknowns of the next one
+    (_start). For the samples in `out`, the intensity of their pixel."""
+    if not gls.nflag:
+        flags = np.zeros(0)
+    values = []
+    for ip in gls.ip:
+        old = ip >= gls.nobs
+        new = np.zeros(ip.size, bool)
+        sky = (ip >= 0) & (ip < min(out.size, gls.nobs))
+        new[sky] = out[ip[sky]]
+        t = np.flatnonzero(old | new).astype(np.int32)
+        p, isflag = ip[t], old[t]
+        v = np.empty(t.size)
+        v[isflag] = flags[p[isflag] - gls.nobs]
+        v[~isflag] = m[0, p[~isflag]]
+        values.append((t, ip.size, v))
+    return values
+
+
+def _start(fit, gls, npix):
+    """(x0, flags0): the start of the solve of `gls`, a new GLS, from the
+    solution of the previous calibration iteration (None: 0). The map also if
+    the last pixel hit is another one (e.g. pixels left out of the fits); the
+    flagged samples from their values in fit.flagged, if the chunks are the same."""
+    x0, flags0 = fit.x0, None
+    if x0 is not None and x0.shape[0] != gls.ncomp:
+        x0 = None
+    elif x0 is not None and x0.shape[1] != gls.nobs:
+        x0 = x0[:, :npix]  # not the virtual pixels, whose labels may have changed
+    old, fit.flagged = fit.flagged, None
+    if old is not None and gls.nflag and [n for _, n, _ in old] == [ip.size for ip in gls.ip]:
+        flags0 = np.zeros(gls.nflag)
+        for ip, (t, n, v) in zip(gls.ip, old):
+            x = np.zeros(n)
+            x[t] = v
+            now = np.flatnonzero(ip >= gls.nobs)
+            flags0[ip[now] - gls.nobs] = x[now]
+    return x0, flags0
 
 
 def _sample(x, d, pix, angle, loc, nthreads):
@@ -2245,9 +2290,8 @@ def _make_maps(data, nside, coordinates, params, comm, nthreads, verbose, fit=No
         gap_iterations = _conditional_tod(tod_c, gls, npix, common_modes, chunks.method, chunks.flag_rng, nthreads)
         if comm is not None:
             gap_iterations = max(comm.allgather(gap_iterations))
-    # warm start from the previous calibration iteration (if the pixels are the same)
-    x0 = None if fit is None or fit.x0 is None or fit.x0.shape != (gls.ncomp, gls.nobs) else fit.x0
-    flags0 = fit.flags0 if reuse else None  # and of the flagged samples, with the same GLS (same flags)
+    # warm start from the previous calibration iteration: the maps and the flagged samples
+    x0, flags0 = (None, None) if fit is None else (fit.x0, fit.flags0) if reuse else _start(fit, gls, npix)
     if pad is not None and pad.get("x0") is not None:  # pad_iterations: the previous solution, without the
         prev = pad["x0"]  # virtual pixels of the margins (labels >= npix), now without unknowns
         if prev.shape[0] == gls.ncomp and prev.shape[1] >= gls.nobs:

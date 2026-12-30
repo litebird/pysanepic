@@ -877,6 +877,48 @@ def test_maps_of_last_solve_only(monkeypatch, case):
         assert np.array_equal(res.gradient, ref.gradient)
 
 
+def test_warm_start_new_gls(monkeypatch):
+    """The GLS made again after the first calibration iteration (samples in
+    pixels without Q/U flagged) and for the final maps start from the previous
+    solution, also if the last pixels hit are not the same (other nobs), with
+    the flagged samples from their values at the same samples: the second
+    solve starts far below |b| and the gains are those of the cold start."""
+    import pysanepic.mapmaker as mapmaker
+    from pysanepic import GLS, CalibrationParameters
+
+    nside = 16
+    data, _, _ = calibration_data(nside, 60_000, 10.0, 12_000)
+    data = data[:3]
+    mask = np.ones(12 * nside**2)
+    mask[12 * nside**2 // 2 - 100 : 12 * nside**2 // 2 + 100] = 0
+    last = max(d.pointing._pixels_psi_loc(nside, mapmaker._coordinates("E", ""), 1)[0].max() for d in data)
+    mask[last - 5 :] = 0  # the last pixels hit: only in the final GLS
+    kw = dict(coordinates="E", params=GLSParameters(chunk_s=1200.0, tol=1e-20, angle_dtype=np.float64),
+              calibration=CalibrationParameters(gain_period_s=1200.0, n_iter=3, mask=mask))
+    solve, first = GLS.solve, []
+
+    def spy(self, *a, **k):
+        m, info = solve(self, *a, **k)
+        first.append((self.nobs, info["residuals"][0], info["iterations"]))
+        return m, info
+
+    monkeypatch.setattr(GLS, "solve", spy)
+    warm = make_maps(data, nside, **kw)
+    nobs, r0, _ = zip(*first)
+    assert len(first) == 4 and nobs[3] > nobs[0]
+    assert r0[0] == 1.0 and max(r0[1:3]) < 0.1 and r0[3] < 1.0
+    monkeypatch.setattr(mapmaker, "_flag_values", lambda *a: None)
+    monkeypatch.setattr(mapmaker, "_start", lambda *a: (None, None))
+    cold = make_maps(data, nside, **kw)
+    assert first[5][1] == 1.0
+    assert max(np.abs(a - b).max() for a, b in zip(warm.gains, cold.gains)) < 1e-9
+    seen = cold.maps != hp.UNSEEN
+    assert np.array_equal(warm.maps != hp.UNSEEN, seen)
+    d = np.where(seen, warm.maps - cold.maps, 0.0)
+    d[0, seen[0]] -= d[0, seen[0]].mean()  # the I monopole is unconstrained
+    assert np.abs(d).max() < 1e-8 * np.abs(cold.maps[seen]).max()
+
+
 def test_sky_model_sampling():
     """alm interpolated at the pixel centers equal the alm2map maps sampled in
     the pixel (I and Q/U with the polarization angle and efficiency); a

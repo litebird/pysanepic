@@ -2589,7 +2589,8 @@ class GLS:
         instead of that of this b (the global iterations of make_maps use
         that of their first solve, as SANEPIC its var00); info["bb"] is the
         one used.
-        x0: optional starting map (ncomp, nobs). Returns (map (ncomp, nobs) on
+        x0: optional starting map (ncomp, nobs), or of another number of pixels (the first
+        ones in common are used, the others start at 0). Returns (map (ncomp, nobs) on
         every rank, info dict) with "iterations", "converged", "residuals"
         (norm(r)^2 / norm(b)^2 at each iteration) and "amplitudes" (the
         template amplitudes of this rank, by label; empty without templates),
@@ -2634,7 +2635,9 @@ class GLS:
             del xp  # only the amplitude means are needed during the PCG
         x = np.zeros_like(b)
         if x0 is not None:
-            x[: self._nsky] = (x0[:, self.lo : self.hi] * self.mask).ravel()
+            start = x0[:, self.lo : self.hi]  # fewer pixels than nobs: the others start at 0
+            n = start.shape[1]
+            x[: self._nsky].reshape(self.ncomp, self.nloc)[:, :n] = start * self.mask[:, :n]
         warm = flags0 is not None and self.nflag > 0  # local: _pcg makes start collective
         if warm:
             x[self._nsky : self._nsky + self.nflag] = flags0
