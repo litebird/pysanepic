@@ -466,6 +466,45 @@ def _backproject_sel(ip, t, c2, s2, pol, gx, gy, grad, idx, edges, buf, locbuf):
                         buf[p, g + 4] += t[i] * (y * y - _Q2)
 
 
+@numba.njit(parallel=True, cache=True)
+def _backproject_order(ip, t, c2, s2, pol, gx, gy, grad, order, bounds, buf, locbuf):
+    """_backproject with the samples of each thread listed (see _thread_order):
+    thread th adds order[bounds[th] : bounds[th + 1]], the last one the flagged
+    samples. The same sums as _backproject."""
+    nobs = buf.shape[0]
+    g = 3 if pol else 1
+    for th in numba.prange(bounds.size - 1):
+        for i in order[bounds[th] : bounds[th + 1]]:
+            p = ip[i]
+            if p >= nobs:
+                locbuf[p - nobs] += t[i]
+                continue
+            buf[p, 0] += t[i]
+            if pol:
+                buf[p, 1] += t[i] * c2[i]
+                buf[p, 2] += t[i] * s2[i]
+            if grad:
+                x, y = gx[i], gy[i]
+                buf[p, g] += t[i] * x
+                buf[p, g + 1] += t[i] * y
+                if grad > 1:
+                    buf[p, g + 2] += t[i] * (x * x - _Q2)
+                    buf[p, g + 3] += t[i] * x * y
+                    buf[p, g + 4] += t[i] * (y * y - _Q2)
+
+
+def _thread_order(ip, nobs, nt):
+    """(order, bounds) of the samples of a chunk for nt threads: thread th has
+    order[bounds[th] : bounds[th + 1]], about the same number of samples each,
+    in time order in each pixel, with pixels of its own; the flagged samples
+    (p >= nobs) are the last part, after bounds[nt]."""
+    nslab = max(min(32 * nt, nobs), 1)
+    order, starts = _slab_order(ip, nobs, nslab)
+    n = starts[nslab]
+    bounds = starts[np.searchsorted(starts[: nslab + 1], n * np.arange(nt + 1) // nt)]
+    return order, np.append(bounds, order.size)
+
+
 def _sample_blocks(n):
     """The number of blocks of samples of the parallel counting sorts (one per
     thread, of at least 65536 samples)."""
@@ -1353,6 +1392,16 @@ class _RankSum:
             with numba_threads(gls.nthreads):
                 _zero(out.reshape(-1))
 
+    def ordered(self, k, item, locbuf):
+        """backproject of chunk k at every product of the PCG: the samples of
+        each thread listed once (4 bytes per sample, until GLS._free), instead
+        of every thread reading all the pixels of the chunk."""
+        g = self.gls
+        if k not in g._orders:
+            order, bounds = _thread_order(item[0], g.nobs, numba.get_num_threads())
+            g._orders[k] = order.astype(np.int32), bounds
+        _backproject_order(*item, *g._orders[k], self.map, locbuf)
+
     def backproject(self, items, locbuf):
         """P^T t of the chunks items (ip, t, c2, s2, pol, gx, gy, grad); their
         flagged samples into locbuf."""
@@ -1655,6 +1704,7 @@ class GLS:
         self._w32 = {}  # weights in float32, by id of the (shared) float64 arrays
         self._fftbuf = {}  # FFT work buffers, reused over chunks and iterations
         self._slots = []  # work buffers of the chunk workers (see _apply_chunks)
+        self._orders = {}  # the samples of each thread in P^T without private maps (_RankSum.ordered)
         self._maps = self._touched = None  # their private P^T maps, and the pixels hit in each (_touched_blocks)
         self._pool = None
         fl = [p.size for p in self.ip] if fft_lengths is None else np.broadcast_to(fft_lengths, (len(self.ip),)).tolist()
@@ -2045,18 +2095,14 @@ class GLS:
 
     def _ordered_coverage(self, scale):
         """_chunk_coverage with one array, the same for any number of threads:
-        the samples of each chunk in slabs of pixels (_slab_order), in as many
-        runs of slabs with about the same number of samples as the threads."""
+        the samples of each chunk shared by the threads by pixels (_thread_order)."""
         out = np.zeros((self.nobs, self._ncov))
         nt = min(self.nthreads, numba.config.NUMBA_NUM_THREADS)
         with numba_threads(self.nthreads):
             for k, ip in enumerate(self.ip):
                 _, c2, s2 = self._pol_arrays(k)
-                nslab = min(32 * nt, max(self.nobs, 1))
-                order, starts = _slab_order(ip, self.nobs, nslab)
-                n = starts[nslab]  # after them, the flagged samples
-                bounds = starts[np.searchsorted(starts[: nslab + 1], n * np.arange(nt + 1) // nt)]
-                _coverage_order(ip, c2, s2, self.pol, *self._grad_arrays(k), order, bounds, out,
+                order, bounds = _thread_order(ip, self.nobs, nt)
+                _coverage_order(ip, c2, s2, self.pol, *self._grad_arrays(k), order, bounds[:-1], out,
                                 1.0 if scale is None else float(scale[k]))
         return out
 
@@ -2503,7 +2549,7 @@ class GLS:
         float32). P^T goes into a private map per worker if all of them fit in
         _PRIVATE_MAPS_BYTES (nside 512: 75 MB each), summed at the end;
         otherwise, in batches of one chunk per worker, all the threads add
-        P^T of each chunk to the map by pixel ranges, as without workers.
+        P^T of each chunk to the map, each on its own pixels.
         The unknowns of flagged samples belong to one chunk each: the workers
         add to them in place, without private copies (they can be ~20% of
         the samples, e.g. a Galactic mask during the calibration).
@@ -2584,6 +2630,10 @@ class GLS:
             for i in range(0, len(ks), nw):  # the groups of _round_groups: one set of rounds each
                 batch = ks[i : i + nw]
                 done = list(pool.map(work, zip(batch, slots)))
+                if isinstance(buf, _RankSum):
+                    for k, (pol, c2, s2, f) in zip(batch, done):
+                        buf.ordered(k, (self.ip[k], f, c2, s2, pol, *self._grad_arrays(k)), self._locbuf)
+                    continue
                 self._pt_group(buf, [(k, f, c2, s2, pol) for k, (pol, c2, s2, f) in zip(batch, done)], self._locbuf)
         for slot in slots:
             self._locbuf[self.nflag :] += slot["loc"]
@@ -2848,6 +2898,7 @@ class GLS:
         self._fftbuf = {}
         self._slots = []
         self._maps = self._touched = None
+        self._orders = {}
         if self._node is not None:
             self._node.release("ranks")
 
