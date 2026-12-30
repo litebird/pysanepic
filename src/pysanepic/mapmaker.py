@@ -332,7 +332,8 @@ class MapResult:
     hit_map : number of samples per pixel.
     nside, coordinates : pixelization of the maps.
     iterations : number of PCG iterations.
-    converged : whether norm(r)^2 / norm(b)^2 < tol was reached.
+    converged : whether norm(r)^2 / norm(b)^2 < tol was reached; False if the
+        refills stopped by stagnation (Gaps.refill_tol).
     residuals : norm(r)^2 / norm(b)^2 at each iteration. With calibration,
         iterations, converged and residuals are those of the last GLS solve.
     gains : with calibration, the gains of the DetectorData of this rank (in
@@ -1212,6 +1213,7 @@ def _make_maps_refill(data, nside, coordinates, params, comm, nthreads, verbose)
         if gaps.refill_tol:
             first.append(new.residuals[1])
             if len(first) > 5 and first[-1] > first[-6] / 2:  # the same rule as the C++ -Y
+                res.converged = False  # even if the PCG of this refill reached tol
                 if verbose and root:
                     print(f"refill {k + 1}: residual {first[-1]:.3e} after one PCG iteration not 2 times below "
                           f"that of 5 refills earlier ({first[-6]:.3e}): the last one, not converged")
