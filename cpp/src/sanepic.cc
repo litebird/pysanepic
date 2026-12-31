@@ -102,16 +102,19 @@ void read_bolofile(string fname, list<string>& bolos);
 
 void fmodelTC(double *pp, long ns, fftw_complex *Fu);
 
-double MPI_compute_chi2(fftw_complex *fdatas0, fftw_complex *fodipole,
-            fftw_complex *fdatas, fftw_complex *fdata, double *map, long nseg,
-			long *datatopix, long *indpix, double *psip, double *relCalib,
-			unsigned char *segon, double *SpN_all, long npix, long ns, long ndet,
-			long iseg_min, long lnr, int nsubm, bool polar, double *polardet,
-            double *polarang, bool GalBP, double *relfGal, long newrank);
+
 
 void forceLeakzero(double *PtNPmatStot, long nside, long *indpix, long ipixmin, long nsmpix, bool polar);
 
 void forceEdgePixZero(double *PNdtot, long nsmpix, long ipixmin, long nfirstedge, bool polar, bool GalBP);
+
+void em_fit_gains(fftw_complex *fdatas0, double *map, const double *orbt, const double *relCalib, long *datatopix,
+		  long *indpix, double *psip, long npix, long ns, long marge, long ndet, long nseg, long iseg_min,
+		  unsigned char *segon, long lnr, double *SpN_all, bool polar, double *polardet, double *polarang,
+		  int GalBP, double *relfGal, const long *frFirst, const long *frStart, const long *frLen,
+		  double *zeta, double *gamma, double *oY, double *oPm, double *oo);
+void em_apply_gains(fftw_complex *fdatas0, const double *orbt, const double *gold, const double *gnew,
+		    long ns, long marge, long ndet, long nseg, long iseg_min, unsigned char *segon, long lnr);
 
 void em_refill_margins(fftw_complex *fdatas0, double *map, long *datatopix, long *indpix, double *psip,
 		       long npix, long ns, long marge, long ndet, long nseg, long iseg_min,
@@ -180,7 +183,7 @@ void usage(char *name)
   cerr << "-K <File Leak coef>    Name of file containing the coefficients of the Leakage component" << endl;
   cerr << "-X <det location file> File providing pointing info for each detector wrt boresight (not used if no -d)"<< endl;
   cerr << "-O <output dir>        output directory" << endl;
-  cerr << "-o <orbital dipole>    consider orbital dipole" << endl;
+  cerr << "-o <orbital dipole>    1: remove the orbital dipole <data dir>/orbdip_<detector> from the data (known calibration; with -r: fitted)" << endl;
   cerr << "-P <pointing ext>      pointing field extension" << endl;
   cerr << "-p <polar>             set this keyword if polarization is included" << endl;
   cerr << "-b <extra component>   set this keyword if extra component is estimated" << endl;
@@ -188,7 +191,8 @@ void usage(char *name)
   cerr << "-n <nb of segments>    Number of data segments" << endl;
   cerr << "-N <Nside>             Healpix nside" << endl;
   cerr << "-R <Global recalib>    Global recalibration coef for each detector" << endl;
-  cerr << "-r <recalib>           If set, recalibrate data on some timescale (to implement)" << endl;
+  cerr << "-r <recalib>           If set, fit the gains with the orbital dipole (orbdip_<detector>) after each map (Eq. gain; with -y: ECM with the inpainting); one per segment, or one per detector with -R 1. Gains written to <-O>_gains_<-e>_<k>" << endl;
+  cerr << "-x <1>                 With -r: after the gains, the common factor lambda of (g, m') -> (lambda g, m'/lambda), fitted on the orbital dipole only (ECM step along the degenerate direction of the gains and the map)" << endl;
   cerr << "-c <recalib leakage>   If set, recalibrate leakage component" << endl;
   cerr << "-j <Delt iter>         Number of iterations after which the maps are recalculated" << endl;
   cerr << "-L <no baseline>       Keyword specifiying if a baseline is removed from the data or not (0 for YES, 1 for NO)" << endl;
@@ -200,10 +204,11 @@ void usage(char *name)
   cerr << "-i <write interm. maps> Set to 0 if intermediate maps every 10 iteration are not written. Default is 1." << endl;
   cerr << "-y <EM iterations>     With -q 2: after the first map, this number of global iterations, each one inpainting the margins from d - P m' with m' the previous map (data kept in memory), the margin pixels fixed to 0 and the PCG started from the previous map. The maps of iteration k are map_*_<tag>_<k+1>" << endl;
   cerr << "-S <n>                 With -y: write the maps of every n-th global iteration only (and of the first and the last)" << endl;
-  cerr << "-Y <factor>            With -y: in each global iteration (after the first map), the PCG stops as soon as its criterion is this factor below its value at the start of the iteration (or at -T); the first global iteration whose criterion at iter = 0 reaches -T is the last one" << endl;
+  cerr << "-Y <factor>            With -y: in each global iteration (after the first map), the PCG stops as soon as its criterion is this factor below its value at the start of the iteration (or at -T); the first global iteration whose criterion at iter = 0 reaches -T is the last one, or whose criterion at iter = 0 is not 2 times below its value 20 global iterations before (stagnation); -y is then only a maximum" << endl;
   cerr << "-T <stop criterion>    The PCG stops when the squared residual relative to the first one is below the specified value. Default is 1e-15" << endl;
   cerr << "-t <max iterations>    Maximum number of PCG iterations. Default is 2000" << endl;
   cerr << "-W <prior map>         With -q 2: the margins are the inpainting of d - P m', m' read from the maps given by this printf format (%s -> I, Q, U; full HEALPix RING maps of doubles, as written by SANEPIC), and the margin pixels are fixed to 0" << endl;
+  cerr << "-V <first-guess map>   As -W, but m' (e.g. a first estimate of the dipole) is used only for the inpainting of the first PCG, and the margin pixels stay free (to be used with -y)" << endl;
   exit(1);
 }
 
@@ -248,7 +253,7 @@ int main(int argc, char *argv[])
   long ii, jj, kk, ll, iseg, idet, iseg_min, iseg_max, ipr;
   double xsh, ysh;
   int iterw = 10;
-  bool CORRon = 0, polar = 0, GalBP = 0, recalLeak = 0, recalib = 0, applycalib= 0, recalibGlobal = 0;
+  bool CORRon = 0, polar = 0, GalBP = 0, recalLeak = 0, recalib = 0, applycalib= 0, recalibGlobal = 0, pxStep = 0;
   bool odip = 0, recalPolar = 0, Destrip = 0;
   long ndet = 0;
   long ndata, nsegtot, nseg, nside, npix, npixtot, ns, nssp;
@@ -258,7 +263,9 @@ int main(int argc, char *argv[])
   long *isampmin, *isampmax;
   double *offx, *offy, *psi;
   long *indpix, *pixon, *pixonall, *datatopix;
-  fftw_complex *fodipole, *fdatas, *fdata, *fdatas0;
+  fftw_complex *fdatas, *fdata, *fdatas0;
+  double *orbt = NULL;  // -r: orbital dipole o of each (segment, detector) of this process, in time (nsmarg samples),
+                        //     0 in the margins and in the flagged samples, as s~ = (P m + o; 0) of Eq. (gain)
 
 
   recalPolar = 0;   //// Part of code to check
@@ -275,9 +282,13 @@ int main(int argc, char *argv[])
   double emReduce = 0.0;        // -Y: in the global iterations, the PCG stops when var_n < var0/emReduce
   long emSave = 1;              // -S: with -y, the maps written every emSave global iterations (and the last)
   double critIter0 = 1.0;       // -Y: criterion at iter = 0 of the current PCG
+  std::vector<double> critIter0s; // -Y: criterion at iter = 0 of each global iteration, for the stagnation rule
+  const int emStallPasses = 20;  // -Y: stop when the criterion at iter = 0 has not decreased by
+  const double emStallFactor = 2.0; //     emStallFactor over the last emStallPasses global iterations
   long maxIter = 2000;          // -t: at most maxIter PCG iterations
   string priorMap = "";         // -W: map m' of the previous global iteration (printf format, %s -> I, Q, U)
   bool priorMapOn = 0;
+  bool priorFree = 0;           // -V: m' only for the inpainting of the first PCG, the margin pixels stay free
   bool flagOn = 0;               // -G: flags read, one extra pixel per run of flagged samples
   bool PNd_ready = 0;
   bool flgdupl = 0;
@@ -309,7 +320,7 @@ int main(int argc, char *argv[])
 
 
   // Parse command line options
-  while ( (retval = getopt(argc, argv, "F:Z:f:n:l:d:D:C:H:h:w:J:o:O:B:R:X:G:P:e:p:A:m:q:k:K:u:c:N:n:L:g:r:M:E:j:z:b:I:i:T:t:W:y:Y:S:")) != -1) {
+  while ( (retval = getopt(argc, argv, "F:Z:f:n:l:d:D:C:H:h:w:J:o:O:B:R:X:G:P:e:p:A:m:q:k:K:u:c:N:n:L:g:r:M:E:j:z:b:I:i:T:t:W:V:y:Y:S:x:")) != -1) {
     switch (retval) {
     case 'F':
       dirfile = optarg;
@@ -358,6 +369,9 @@ int main(int argc, char *argv[])
       break;
     case 'B':
       bextension = optarg;
+      break;
+    case 'x':
+      pxStep = atoi(optarg);
       break;
     case 'R':
       recalibGlobal = atoi(optarg);
@@ -443,6 +457,11 @@ int main(int argc, char *argv[])
       priorMap = optarg;
       priorMapOn = 1;
       break;
+    case 'V':
+      priorMap = optarg;
+      priorMapOn = 1;
+      priorFree = 1;
+      break;
     case 'y':
       emIter = atol(optarg);
       break;
@@ -474,12 +493,12 @@ int main(int argc, char *argv[])
       cerr << "-W (prior map) needs the inpainting of the margins (-q 2) or flags (-G)" << endl;
       exit(1);
   }
-  if (emIter && (!inpaintOn || recalib || recalLeak || recalPolar)){
-      cerr << "-y (EM iterations) needs the inpainting of the margins (-q 2) or flags (-G), without recalibration" << endl;
+  if (emIter && (!inpaintOn || recalLeak || recalPolar)){
+      cerr << "-y (EM iterations) needs the inpainting of the margins (-q 2) or flags (-G), without recalibration of the leakage or the polarization" << endl;
       exit(1);
   }
   // margin pixels fixed to 0: with zero padding (-q 1), or with the inpainting of d - P m' (-W)
-  bool zeroEdge = (padfill == 1) || priorMapOn;
+  bool zeroEdge = (padfill == 1) || (priorMapOn && !priorFree);
 
   string *bolonames;
   if (ndet != 0){ 
@@ -720,7 +739,8 @@ MPI_Barrier(MPI_COMM_WORLD);
         fdatas = new fftw_complex[nsmarg*ndet];
         fdata = new fftw_complex[nsmarg];
         fdatas0 = new fftw_complex[(nsmarg/2+1)*ndet*nseg];
-        fodipole = new fftw_complex[(ns/2+1)*ndet*nseg];
+        if (recalib)
+            orbt = new double[nsmarg*ndet*nseg];
         odipole = new double[ns];
   }
   fftw_plan fftplan;
@@ -807,13 +827,14 @@ MPI_Barrier(MPI_COMM_WORLD);
 	                    sprintf(namefilering,"%s/orbdip_%s",dirfile.c_str(),bolo.c_str());
 	                    MyErr=ReadDoubleVECT(orbdata, namefilering, isampmin[iseg], isampmax[iseg]);
 
-	                    fftplan = fftw_plan_dft_r2c_1d(ns, orbdata, fdata, FFTW_ESTIMATE);
-	                    fftw_execute(fftplan);
-	                    fftw_destroy_plan(fftplan);
-	                    for (ii=0;ii<ns/2+1;ii++){
-	                        fodipole[ii+idet*(ns/2+1)+(iseg-iseg_min)*ndet*(ns/2+1)][0] = fdata[ii][0];
-	                        fodipole[ii+idet*(ns/2+1)+(iseg-iseg_min)*ndet*(ns/2+1)][1] = fdata[ii][1];
-	                    }
+	                    if (recalib){
+                        double *ot = orbt + nsmarg*(iseg-iseg_min) + nsmarg*nseg*idet;
+                        for (ii=0;ii<nsmarg;ii++)
+                            ot[ii] = 0.0;
+                        for (ii=0;ii<ns;ii++)
+                            if (!(flagOn && flagbuf[ii]))
+                                ot[ii+marge] = orbdata[ii];
+                    }
 	                }
 
 	                for (ii=marge;ii<ns+marge;ii++)
@@ -871,6 +892,11 @@ MPI_Barrier(MPI_COMM_WORLD);
                             data[ii] = data[ii-1];
                       }
 			            //printf("iseg=%ld, data[0] = %10.15g\n",iseg, data[marge]);
+                  // the orbital dipole is removed here, in time, before the margins and the flags are filled:
+                  // with -o (calibration known) and with -r, where the data in memory are z = y/g - o (g = 1 here)
+                  if (odip || recalib)
+                      for (ii=0;ii<ns;ii++)
+                          data[ii+marge] -= orbdata[ii];
 
 
 	                if ((rank == 1) & (iseg == iseg_min))
@@ -990,8 +1016,8 @@ if (marge || nfr){
 	                    fdatas0[ii+idet*(nsmarg/2+1)+(iseg-iseg_min)*ndet*(nsmarg/2+1)][1] = fdata[ii][1];
 	                }
 
-                    if (recalib)  //// or odip??
-	                    delete(orbdata);
+                    if (recalib || odip)
+	                    delete [] orbdata;
 	                delete(data);
 	            }
             }
@@ -1233,8 +1259,8 @@ if (marge || nfr){
   //************************************************************************//
 
   int iter;
-  double var0, var00, var00_, var_n, var_n_, delta0, delta_n, delta_n_, delta_o, rtq, rtqt, alpha, beta, chi2, chi20, chi2tot, absrecal, absrecal_old;
-  double *S, *tmpmap, *PtNPmatStot, *d, *Mp, *Mptot, *sumCross, *sumCrosstot, *qtot, *relCalib, *relCalib_old, *zeta, *gamma, *zeta_all, *gamma_all;
+  double var0, var00, var00_, var_n, var_n_, delta0, delta_n, delta_n_, delta_o, rtq, rtqt, alpha, beta, chi2, chi20, chi2tot;
+  double *S, *tmpmap, *PtNPmatStot, *d, *Mp, *Mptot, *sumCross, *sumCrosstot, *qtot, *relCalib, *relCalib_old, *zeta, *gamma;
   long *hits, *hitstot, *tmptabl;
   double *tmptab, *tmpinitmap, *tmpinitmap2, *Nd;
 
@@ -1245,8 +1271,7 @@ if (marge || nfr){
   relCalib_old = new double[ndet*nsegtot];
   zeta = new double[ndet*nsegtot];
   gamma = new double[ndet*nsegtot];
-  zeta_all = new double[ndet];
-  gamma_all = new double[ndet];
+  double *oYa = new double[ndet*nsegtot], *oPma = new double[ndet*nsegtot], *ooa = new double[ndet*nsegtot];
   initarray(relCalib,nsegtot*ndet,1.0);
   zeros(gamma,nsegtot*ndet);
   zeros(zeta,nsegtot*ndet);
@@ -1291,22 +1316,15 @@ if (marge || nfr){
   int rloop = 1;
   while (rloop && rloop < 500 && (emIter || var0/var00 > StopCriterium)){
 
-    if ((recalib || applycalib ) && (newrank != 0)){
+    //// -r: the data in memory are already z = y/g - o (rescaled when the gains change); a calibration
+    //// read from a file (applycalib) is applied once
+    if (applycalib && rloop == 1 && (newrank != 0)){
         for (iseg=0;iseg<nseg;iseg++)
 	        for (idet=0;idet<ndet;idet++)
 	            if (segon[idet*lnr + iseg+iseg_min])
 	                for (ii=0;ii<nsmarg/2+1;ii++){
 	                    fdatas0[ii+idet*(nsmarg/2+1)+iseg*ndet*(nsmarg/2+1)][0] /= relCalib[idet + (iseg+iseg_min)*ndet];
 	                    fdatas0[ii+idet*(nsmarg/2+1)+iseg*ndet*(nsmarg/2+1)][1] /= relCalib[idet + (iseg+iseg_min)*ndet];
-	                }
-    }
-    if ((recalib || odip) && (newrank != 0)){
-        for (idet=0;idet<ndet;idet++)
-	        for (iseg=0;iseg<nseg;iseg++)
-	            if (segon[idet*lnr + iseg+iseg_min])
-	                for (ii=0;ii<nsmarg/2+1;ii++){
-	                    fdatas0[ii+idet*(nsmarg/2+1)+iseg*ndet*(nsmarg/2+1)][0] -= fodipole[ii+idet*(nsmarg/2+1)+iseg*ndet*(nsmarg/2+1)][0];
-	                    fdatas0[ii+idet*(nsmarg/2+1)+iseg*ndet*(nsmarg/2+1)][1] -= fodipole[ii+idet*(nsmarg/2+1)+iseg*ndet*(nsmarg/2+1)][1];
 	                }
     }
 
@@ -1992,6 +2010,16 @@ if (marge || nfr){
       if (rank == 0)
         printf("EM: criterion %g reached at iter = 0 of global iteration %d: last one\n", StopCriterium, rloop-1);
       emIter = rloop - 1;
+    } else if (emReduce > 0 && rloop > 1 && rloop <= emIter){
+      //// stagnation: no significant decrease over the last emStallPasses global iterations
+      critIter0s.push_back(critIter0);
+      size_t k = critIter0s.size();
+      if (k > (size_t) emStallPasses && critIter0s[k-1] > critIter0s[k-1-emStallPasses]/emStallFactor){
+        if (rank == 0)
+          printf("EM: criterion at iter = 0 %g, not %g times below its value %d global iterations before (%g): last one\n",
+                 critIter0s[k-1], emStallFactor, emStallPasses, critIter0s[k-1-emStallPasses]);
+        emIter = rloop - 1;
+      }
     }
     
     if (newrank == 0)
@@ -2337,205 +2365,15 @@ if (marge || nfr){
     
     
     
-    if (rank == 0)
-      printf("JUST BEFORE recalib \n");
-    
-    
-    double *Ndtmp;
-    double *relfI_n;
-    // De-calibrate data and re-add dipole
-    if (recalib || odip){
-      if (newrank != 0){
-	for (ii=0;ii<(ns/2+1)*ndet*nseg;ii++){
-	  fdatas0[ii][0] += fodipole[ii][0];
-	  fdatas0[ii][1] += fodipole[ii][1];
-	}
-      }
-    }
-        
-    
-    if (recalib){
-      if (newrank != 0)
-	for (iseg=0;iseg<nseg;iseg++)
-	  for (idet=0;idet<ndet;idet++)
-	    if (segon[idet*lnr + iseg+iseg_min])
-	      for (ii=0;ii<ns/2+1;ii++){
-		fdatas0[ii+idet*(ns/2+1)+iseg*ndet*(ns/2+1)][0] *= relCalib[idet + (iseg+iseg_min)*ndet];
-		fdatas0[ii+idet*(ns/2+1)+iseg*ndet*(ns/2+1)][1] *= relCalib[idet + (iseg+iseg_min)*ndet];
-	      }
-      
-      
-      relfI_n = new double[ndet*nsegtot];
-      
-      MPI_Barrier(MPI_COMM_WORLD);
-      
-      
-      if (!recalLeak && !recalPolar){
-	if (newrank != 0)
-	  tmpinitmap = new double[npixtot];
-	
-	MPI_Bcast(tmpinitmap,npixtot,MPI_DOUBLE,0,MPI_COMM_WORLD);
-      }
-      
-      
-      if (newrank != 0){
-	PNd = new double[nsmpixtot];
-	Ndtmp = new double[ns];
-      }
-      
-      
-      for (idet=0;idet<ndet;idet++)
-	for (iseg=0;iseg<nsegtot;iseg++)
-	  relCalib_old[idet + iseg*ndet] = relCalib[idet + iseg*ndet];
-      
-      
-      absrecal = 1.0;
-      int niterlim = 1;
-      if (rloop < 6) niterlim = 50;
-      
-      for (int rerun=0;rerun < niterlim;rerun++){
-	
-	/// compute chi2
-	chi2 = MPI_compute_chi2(fdatas0,fodipole,fdatas,fdata,tmpinitmap,nseg,datatopix,indpix,psip,relCalib,segon,SpN_all,npix,ns,ndet,iseg_min,lnr,nsubm,polar,polardet,polarang,GalBP,relfGal,newrank);
-	if (rank == 0)
-	  printf("Before recal chi2 = %10.15g\n",chi2);
-	
-	zeros(relCalib,ndet*nsegtot);
-	zeros(zeta,ndet*nsegtot);
-	zeros(gamma,ndet*nsegtot);
-	
-	if (newrank != 0){
-	  for (idet=0;idet<ndet;idet++){
-	    for (iseg=0;iseg<nseg;iseg++){
-	      if (segon[idet*lnr + iseg+iseg_min]){
-		
-		double cPNPc = 0.0;
-		double sPNd = 0.0;
-		long pfd = 0;
-		
-		// Compute Ps
-		deproject(tmpinitmap,indpix,datatopix+iseg*ns+ns*nseg*idet,
-			  psip+iseg*ns+ns*nseg*idet,ns,npix,Nd,polar,*(polardet+idet),*(polarang+idet),
-			  GalBP,*(relfGal+idet));
-		
-		fftplan = fftw_plan_dft_r2c_1d(ns, Nd, fdata, FFTW_ESTIMATE);
-		fftw_execute(fftplan);
-		fftw_destroy_plan(fftplan);
-		
-		for (ii=0;ii<ns/2+1;ii++){
-		  pfd = ii+idet*(ns/2+1)+iseg*ndet*(ns/2+1);
-		  sPNd += (fdatas0[pfd][0]*(fdata[ii][0]/absrecal + fodipole[pfd][0])  +  fdatas0[pfd][1]*(fdata[ii][1]/absrecal + fodipole[pfd][1]))*SpN_all[ii+idet*ns+idet*ndet*ns] / double(nsubm) * 2.0;
-		}
-		
-		for (ii=0;ii<ns/2+1;ii++){
-		  fdata[ii][0] = (fdata[ii][0]/absrecal + fodipole[ii+idet*(ns/2+1)+iseg*ndet*(ns/2+1)][0])*sqrt(SpN_all[ii+idet*ns+idet*ndet*ns]);
-		  fdata[ii][1] = (fdata[ii][1]/absrecal + fodipole[ii+idet*(ns/2+1)+iseg*ndet*(ns/2+1)][1])*sqrt(SpN_all[ii+idet*ns+idet*ndet*ns]);
-		}
-		
-		//// computation of cPNPc with an alternative approach
-		for (ii=0;ii<ns/2+1;ii++)
-		  cPNPc += (fdata[ii][0]*fdata[ii][0] + fdata[ii][1]*fdata[ii][1]) / 2.0;
-		
-		//Compute final calib
-		relCalib[idet+(iseg+iseg_min)*ndet] = sPNd/cPNPc;
-		zeta[idet+(iseg+iseg_min)*ndet] = sPNd;
-		gamma[idet+(iseg+iseg_min)*ndet] = cPNPc;
-	      }
-	    }
-	  }
-	}
-	
-	
-	// Merge information
-	MPI_Reduce(relCalib,relfI_n,ndet*nsegtot,MPI_DOUBLE,MPI_SUM,0,MPI_COMM_WORLD);
-	MPI_Bcast(relfI_n, ndet*nsegtot,MPI_DOUBLE,0,MPI_COMM_WORLD);
-	MPI_Barrier(MPI_COMM_WORLD);
-	for (ii=0;ii<ndet*nsegtot;ii++)
-	  relCalib[ii] = relfI_n[ii]/double(nsubm);
-	
-	MPI_Reduce(zeta,relfI_n,ndet*nsegtot,MPI_DOUBLE,MPI_SUM,0,MPI_COMM_WORLD);
-	MPI_Bcast(relfI_n, ndet*nsegtot,MPI_DOUBLE,0,MPI_COMM_WORLD);
-	MPI_Barrier(MPI_COMM_WORLD);
-	for (ii=0;ii<ndet*nsegtot;ii++)
-	  zeta[ii] = relfI_n[ii];
-	
-	MPI_Reduce(gamma,relfI_n,ndet*nsegtot,MPI_DOUBLE,MPI_SUM,0,MPI_COMM_WORLD);
-	MPI_Bcast(relfI_n, ndet*nsegtot,MPI_DOUBLE,0,MPI_COMM_WORLD);
-	MPI_Barrier(MPI_COMM_WORLD);
-	for (ii=0;ii<ndet*nsegtot;ii++)
-	  gamma[ii] = relfI_n[ii];
-	
-	if (recalibGlobal){
-	  for (idet=0;idet<ndet;idet++){
-	    zeta_all[idet] = 0.0;
-	    gamma_all[idet] = 0.0;
-	    for (iseg=0;iseg<nsegtot;iseg++){
-	      if (segon[idet*lnr + iseg]){
-		zeta_all[idet] += zeta[idet+iseg*ndet];
-		gamma_all[idet] += gamma[idet+iseg*ndet];
-	      }
-	    }
-	    for (iseg=0;iseg<nsegtot;iseg++)
-	      relCalib[idet+iseg*ndet] = zeta_all[idet]/gamma_all[idet];
-	    
-	    if (rank == 0)
-	      printf("Coef calib det %ld is %10.15g\n",idet,zeta_all[idet]/gamma_all[idet]);
-	    
-	  }
-	}
-	
-	
-	/// compute chi2
-	chi2 = MPI_compute_chi2(fdatas0,fodipole,fdatas,fdata,tmpinitmap,nseg,datatopix,indpix,psip,relCalib,segon,SpN_all,npix,ns,ndet,iseg_min,lnr,nsubm,polar,polardet,polarang,GalBP,relfGal,newrank);
-	if (rank == 0)
-	  printf("After recal chi2 = %10.15g\n",chi2);
-	
-	absrecal = 1.0;
-	if (rloop < 6){
-	  absrecal = 0.0;
-	  absrecal_old = 0.0;
-	  for (idet=0;idet<ndet;idet++){
-	    absrecal += zeta_all[idet]/gamma_all[idet]/double(ndet);
-	    absrecal_old += relCalib_old[idet]/double(ndet);
-	  }
-	  absrecal = absrecal/absrecal_old;
-	  if (rank == 0)
-	    printf("recal = %10.15g\n",absrecal);
-	}
-      }
-      
-      if (newrank != 0){
-	delete [] PNd;
-	//delete [] Nd;
-	delete [] Ndtmp;
-	//delete [] fdata;
-      }
-    
-    
-      delete [] relfI_n;
-
-      
-      //************** Write recalibration coefficients to disk ****************//
-      if (rank == 0){
-	//sprintf(mapoutstr, "%s/RelCalib%d", Param->info_Ringnumb.groupName,rloop+21);
-	FILE *fp;
-	char filn2[100];
-	sprintf(filn2,"%s%d","relCalib.dat",rloop);
-	fp=fopen(filn2,"w");
-	fwrite(relCalib,ndet*nsegtot*sizeof(double),1,fp);
-	fclose(fp);
-      }
-      
-    }
-    
-    
-    
     //********************** EM iteration of the inpainting (-y) ************************//
     //// m' = this map, sent to the workers; the margins of each segment are inpainted again
     //// from d - P m' (data in memory, in fdatas0), the margin pixels are fixed to 0 from now
     //// on (also in the map that starts the next PCG, as with -W -I)
-    if (emIter && rloop <= emIter){
-      if (newrank != 0)
+    //// With -r, the order of the paper: E step, map, gains on the data of this E step, then the E step with
+    //// the new map and gains for the next map. At iteration 0 (rloop = 1) the gaps still hold the data
+    //// modelled by the virtual pixels, so the E step is also done before the gains (once).
+    auto eStep = [&](bool alloc){
+      if (alloc && newrank != 0)
         tmpinitmap = new double[npixtot];
       MPI_Bcast(tmpinitmap,npixtot,MPI_DOUBLE,0,MPI_COMM_WORLD);
       long ncomp = 1 + (polar ? 2 : 0) + (GalBP ? 1 : 0);
@@ -2549,13 +2387,104 @@ if (marge || nfr){
       zeroEdge = 1;
       if (rank == 0)
         printf("EM iteration %d: margins inpainted from d - P m' (m' = map %d)\n", rloop, rloop);
+    };
+    bool gainNow = recalib && (!emIter || rloop <= emIter);
+    bool eBefore = emIter && rloop <= emIter && (!gainNow || rloop == 1);
+    if (eBefore)
+      eStep(true);
+
+    //********************** Gains (-r): Eq. (gain), ECM step after the map ************************//
+    //// g_d = [s~^t N^-1 s~]^-1 s~^t N^-1 (y; E[x|y,m',g']), s~ = (P m + o; 0) (0 in the margins and the
+    //// flags), m the map just solved, N^-1 the inverse noise spectrum of the segment. The data in memory are
+    //// z = y/g' - o on the observed samples and E[x]/g' in the margins and the flags, so (y; E[x]) = g' (z + o~),
+    //// o~ = orbt. With -y (order of the paper), E[x|y,m',g'] is the E step done before this map (with the
+    //// previous map m', noise only in the gaps, as s~); at iteration 0 the gaps still hold the data modelled
+    //// by the virtual pixels, so the E step with this map is done just above, before the gains. Then z is
+    //// rescaled to the new gains and the E step is done with the new map and gains, for the next map.
+    //// -R: one gain per detector, otherwise one per segment. Without -y, correct only without margins and
+    //// flags (their data are not refilled).
+    if (gainNow){
+      if (!eBefore){  // otherwise the E step above has sent the map (margin pixels at 0)
+        if (newrank != 0)
+          tmpinitmap = new double[npixtot];
+        MPI_Bcast(tmpinitmap,npixtot,MPI_DOUBLE,0,MPI_COMM_WORLD);
+      }
+      zeros(zeta,ndet*nsegtot);
+      zeros(gamma,ndet*nsegtot);
+      zeros(oYa,ndet*nsegtot);
+      zeros(oPma,ndet*nsegtot);
+      zeros(ooa,ndet*nsegtot);
+      if (newrank != 0)
+        em_fit_gains(fdatas0, tmpinitmap, orbt, relCalib, datatopix, indpix, psip, npix, ns, marge, ndet, nseg,
+                     iseg_min, segon, lnr, SpN_all, polar, polardet, polarang, GalBP, relfGal,
+                     frFirst.data(), frStart.data(), frLen.data(), zeta, gamma, oYa, oPma, ooa);
+      MPI_Allreduce(MPI_IN_PLACE, zeta, ndet*nsegtot, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+      MPI_Allreduce(MPI_IN_PLACE, gamma, ndet*nsegtot, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+      MPI_Allreduce(MPI_IN_PLACE, oYa, ndet*nsegtot, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+      MPI_Allreduce(MPI_IN_PLACE, oPma, ndet*nsegtot, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+      MPI_Allreduce(MPI_IN_PLACE, ooa, ndet*nsegtot, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+      for (ii=0;ii<ndet*nsegtot;ii++)
+        relCalib_old[ii] = relCalib[ii];
+      for (idet=0;idet<ndet;idet++){
+        double za = 0.0, ga = 0.0;
+        for (iseg=0;iseg<nsegtot;iseg++)
+          if (segon[idet*lnr + iseg]){
+            za += zeta[idet+iseg*ndet];
+            ga += gamma[idet+iseg*ndet];
+            if (!recalibGlobal && gamma[idet+iseg*ndet] > 0)
+              relCalib[idet+iseg*ndet] = zeta[idet+iseg*ndet]/gamma[idet+iseg*ndet];
+          }
+        if (recalibGlobal && ga > 0)
+          for (iseg=0;iseg<nsegtot;iseg++)
+            relCalib[idet+iseg*ndet] = za/ga;
+        if (rank == 0)
+          printf("Gain det %ld: %.15g (fit on all its segments; previous, segment 0: %.15g)\n", idet, za/ga, relCalib_old[idet]);
+      }
+      //// -x: ECM step along (g, m') -> (lambda g, m'/lambda), which leaves g P m' unchanged: the model is
+      //// g P m' + lambda g o~, so lambda = sum g o~^t N^-1 (Y - g P~m') / sum g^2 o~^t N^-1 o~, with
+      //// Y = (y; E[x]) and P~m' = P m' (0 in the gaps): it is fixed by the orbital dipole only. The map
+      //// that starts the next PCG (tmpinitmap) is divided by lambda.
+      if (pxStep){
+        double num = 0.0, den = 0.0;
+        for (idet=0;idet<ndet;idet++)
+          for (iseg=0;iseg<nsegtot;iseg++)
+            if (segon[idet*lnr + iseg]){
+              long ic = idet + iseg*ndet;
+              double g = relCalib[ic];
+              num += g*(oYa[ic] - g*oPma[ic]);
+              den += g*g*ooa[ic];
+            }
+        double lambda = (den > 0) ? num/den : 1.0;
+        for (ii=0;ii<ndet*nsegtot;ii++)
+          relCalib[ii] *= lambda;
+        for (ii=0;ii<npixtot;ii++)
+          tmpinitmap[ii] /= lambda;
+        if (rank == 0){
+          printf("Gain lambda step: lambda - 1 = %.6e\n", lambda - 1.0);
+          for (idet=0;idet<ndet;idet++)
+            printf("Gain det %ld after lambda: %.15g\n", idet, relCalib[idet]);
+        }
+      }
+      if (newrank != 0)
+        em_apply_gains(fdatas0, orbt, relCalib_old, relCalib, ns, marge, ndet, nseg, iseg_min, segon, lnr);
+      if (rank == 0){
+        char filn2[2048];
+        snprintf(filn2, sizeof(filn2), "%s_gains_%s_%d", outdir.c_str(), termin_out.c_str(), rloop);
+        FILE *fp = fopen(filn2, "w");
+        fwrite(relCalib, ndet*nsegtot*sizeof(double), 1, fp);
+        fclose(fp);
+      }
+      if (emIter)  // the E step with the new map and the new gains, for the next map
+        eStep(false);
     }
+
+
 
     /// Compute Chi2 and vary LFER parameters
     
     rloop += 1;
     
-    if (!recalib && !recalLeak && !recalPolar && !(emIter && rloop <= emIter + 1))
+    if (!(recalib && !emIter) && !recalLeak && !recalPolar && !(emIter && rloop <= emIter + 1))
       rloop = 0;
     
     
@@ -3510,51 +3439,6 @@ void fmodelTC(double *pp, long ns, fftw_complex *Fu){
 
 
 
-double MPI_compute_chi2(fftw_complex *fdatas0, fftw_complex *fodipole, fftw_complex *fdatas, fftw_complex *fdata, double *map, long nseg, long *datatopix, long *indpix, double *psip, double *relCalib, unsigned char *segon, double *SpN_all, long npix, long ns, long ndet, long iseg_min, long lnr, int nsubm, bool polar, double *polardet, double *polarang, bool GalBP, double *relfGal, long newrank){
-  
-  
-  long ii, iseg, idet, posrelC, posfdatas;
-  double chi2 = 0.0;
-  double chi2tot = 0.0;
-  
-  
-  if (newrank != 0){
-    for (iseg=0;iseg<nseg;iseg++){  
-      
-      write_tfAS(map,fdatas,datatopix,indpix,psip,npix,ns,ndet,iseg,iseg_min,nseg,
-		 segon,lnr,polar,polardet,polarang,GalBP,relfGal,-1);
-      
-      
-      //// compute chi2
-      for (idet=0;idet<ndet;idet++){
-	
-	if (segon[idet*lnr + iseg+iseg_min]){
-	  // compute first term of chi2
-	  for (ii=0;ii<ns/2+1;ii++){
-	    posrelC = idet+(iseg+iseg_min)*ndet;
-	    posfdatas = ii+idet*(ns/2+1)+iseg*ndet*(ns/2+1);
-	    fdata[ii][0] = (fdatas0[posfdatas][0] - relCalib[posrelC]*(fdatas[ii+idet*ns][0] + fodipole[posfdatas][0]))*sqrt(SpN_all[ii+idet*ns+idet*ndet*ns]);
-	    fdata[ii][1] = (fdatas0[posfdatas][1] - relCalib[posrelC]*(fdatas[ii+idet*ns][1] + fodipole[posfdatas][1]))*sqrt(SpN_all[ii+idet*ns+idet*ndet*ns]);
-	  }
-	  
-	  for (ii=0;ii<ns/2+1;ii++)
-	    chi2 += (fdata[ii][0] * fdata[ii][0] + fdata[ii][1] * fdata[ii][1])/double(nsubm)*2.0;
-	}
-	
-      }
-      
-      
-    } // end of iseg loop
-  }
-  
-  //Chi2:
-  MPI_Reduce(&chi2,&chi2tot,1,MPI_DOUBLE,MPI_SUM,0,MPI_COMM_WORLD);
-  MPI_Bcast(&chi2tot,1,MPI_DOUBLE,0,MPI_COMM_WORLD);
-  chi2 = chi2tot;
-  
-  return chi2;
-  
-}
 
 
 
@@ -3565,6 +3449,119 @@ double MPI_compute_chi2(fftw_complex *fdatas0, fftw_complex *fodipole, fftw_comp
 //// from their FFT (fdatas0, margins included), the margins are inpainted from d - P m'
 //// (Eq. 12 with m' = map, in the compressed pixels) and the data FFT again; the segment
 //// itself is unchanged
+// -r, Eq. (gain): for each (segment, detector) of this process, zeta = s~^t N^-1 (y; E[x]) and gamma =
+// s~^t N^-1 s~ (added to zeta[idet + iseg*ndet], gamma[...], iseg global), with s~ = P m + o on the observed
+// samples and 0 in the margins and the flagged samples, and (y; E[x]) = g' (z + o~), z the data in memory
+// (y/g' - o observed, E[x]/g' in the gaps), o~ = orbt (o observed, 0 in the gaps). N^-1 is circulant on
+// the segment with the margins: the products are sums over the frequencies of the real FFTs, each one
+// counted twice but 0 and nsmarg/2.
+void em_fit_gains(fftw_complex *fdatas0, double *map, const double *orbt, const double *relCalib, long *datatopix,
+		  long *indpix, double *psip, long npix, long ns, long marge, long ndet, long nseg, long iseg_min,
+		  unsigned char *segon, long lnr, double *SpN_all, bool polar, double *polardet, double *polarang,
+		  int GalBP, double *relfGal, const long *frFirst, const long *frStart, const long *frLen,
+		  double *zeta, double *gamma, double *oY, double *oPm, double *oo){
+  long nsmarg = ns + 2*marge, nf = nsmarg/2 + 1, ii;
+  double *z = fftw_alloc_real(nsmarg), *st = fftw_alloc_real(nsmarg), *pm = new double[nsmarg];
+  double *ow = fftw_alloc_real(nsmarg);
+  fftw_complex *fz = fftw_alloc_complex(nf), *fst = fftw_alloc_complex(nf), *fo = fftw_alloc_complex(nf);
+  fftw_plan fwdo = fftw_plan_dft_r2c_1d(nsmarg, ow, fo, FFTW_ESTIMATE);
+  fftw_plan bwd = fftw_plan_dft_c2r_1d(nsmarg, fz, z, FFTW_ESTIMATE);
+  fftw_plan fwdz = fftw_plan_dft_r2c_1d(nsmarg, z, fz, FFTW_ESTIMATE);
+  fftw_plan fwds = fftw_plan_dft_r2c_1d(nsmarg, st, fst, FFTW_ESTIMATE);
+  vector<unsigned char> obs(nsmarg);
+  for (long iseg=0;iseg<nseg;iseg++)
+    for (long idet=0;idet<ndet;idet++){
+      if (!segon[idet*lnr + iseg+iseg_min])
+        continue;
+      long ic = idet + (iseg+iseg_min)*ndet;
+      fftw_complex *fd = fdatas0 + idet*nf + iseg*ndet*nf;
+      for (ii=0;ii<nf;ii++){
+        fz[ii][0] = fd[ii][0];
+        fz[ii][1] = fd[ii][1];
+      }
+      fftw_execute(bwd);  // unnormalized
+      // observed samples: neither in the margins nor flagged
+      for (ii=0;ii<nsmarg;ii++)
+        obs[ii] = (ii >= marge && ii < ns+marge);
+      for (long ifr=frFirst[iseg*ndet+idet];ifr<frFirst[iseg*ndet+idet+1];ifr++)
+        for (long j=0;j<frLen[ifr];j++)
+          obs[marge+frStart[ifr]+j] = 0;
+      long off = nsmarg*iseg + nsmarg*nseg*idet;
+      const double *ot = orbt + off;
+      deproject(map, indpix, datatopix+off, psip+off, nsmarg, npix, pm, polar, polardet[idet], polarang[idet],
+                GalBP, relfGal[idet]);
+      for (ii=0;ii<nsmarg;ii++){
+        z[ii] = relCalib[ic]*(z[ii]/double(nsmarg) + ot[ii]);  // (y; E[x])
+        st[ii] = obs[ii] ? pm[ii] + ot[ii] : 0.0;              // s~
+        ow[ii] = ot[ii];                                       // o~ (0 in the gaps)
+      }
+      fftw_execute(fwdz);
+      fftw_execute(fwds);
+      fftw_execute(fwdo);
+      const double *W = SpN_all + idet*nsmarg + idet*ndet*nsmarg;
+      double num = 0.0, den = 0.0, oy = 0.0, opm = 0.0, ooo = 0.0;
+      for (ii=0;ii<nf;ii++){
+        double c = (ii == 0 || 2*ii == nsmarg) ? 1.0 : 2.0;
+        num += c*W[ii]*(fz[ii][0]*fst[ii][0] + fz[ii][1]*fst[ii][1]);
+        den += c*W[ii]*(fst[ii][0]*fst[ii][0] + fst[ii][1]*fst[ii][1]);
+        // for -x: o~^t N^-1 Y, o~^t N^-1 P~m' (P~m' = s~ - o~), o~^t N^-1 o~
+        double oo_ = fo[ii][0]*fo[ii][0] + fo[ii][1]*fo[ii][1];
+        oy += c*W[ii]*(fz[ii][0]*fo[ii][0] + fz[ii][1]*fo[ii][1]);
+        opm += c*W[ii]*(fst[ii][0]*fo[ii][0] + fst[ii][1]*fo[ii][1] - oo_);
+        ooo += c*W[ii]*oo_;
+      }
+      zeta[ic] += num;
+      gamma[ic] += den;
+      oY[ic] += oy;
+      oPm[ic] += opm;
+      oo[ic] += ooo;
+    }
+  fftw_destroy_plan(bwd);
+  fftw_destroy_plan(fwdz);
+  fftw_destroy_plan(fwds);
+  fftw_destroy_plan(fwdo);
+  fftw_free(z);
+  fftw_free(st);
+  fftw_free(ow);
+  fftw_free(fz);
+  fftw_free(fst);
+  fftw_free(fo);
+  delete [] pm;
+}
+
+
+// -r: the data in memory z = y/g - o~ (E[x]/g in the gaps) go from the gains gold to gnew:
+// z <- (gold/gnew) (z + o~) - o~, in Fourier
+void em_apply_gains(fftw_complex *fdatas0, const double *orbt, const double *gold, const double *gnew,
+		    long ns, long marge, long ndet, long nseg, long iseg_min, unsigned char *segon, long lnr){
+  long nsmarg = ns + 2*marge, nf = nsmarg/2 + 1, ii;
+  double *ot = fftw_alloc_real(nsmarg);
+  fftw_complex *fo = fftw_alloc_complex(nf);
+  fftw_plan fwd = fftw_plan_dft_r2c_1d(nsmarg, ot, fo, FFTW_ESTIMATE);
+  for (long iseg=0;iseg<nseg;iseg++)
+    for (long idet=0;idet<ndet;idet++){
+      if (!segon[idet*lnr + iseg+iseg_min])
+        continue;
+      long ic = idet + (iseg+iseg_min)*ndet;
+      double r = gold[ic]/gnew[ic];
+      if (r == 1.0)
+        continue;
+      const double *o = orbt + nsmarg*iseg + nsmarg*nseg*idet;
+      for (ii=0;ii<nsmarg;ii++)
+        ot[ii] = o[ii];
+      fftw_execute(fwd);
+      fftw_complex *fd = fdatas0 + idet*nf + iseg*ndet*nf;
+      for (ii=0;ii<nf;ii++){
+        fd[ii][0] = r*fd[ii][0] + (r - 1.0)*fo[ii][0];
+        fd[ii][1] = r*fd[ii][1] + (r - 1.0)*fo[ii][1];
+      }
+    }
+  fftw_destroy_plan(fwd);
+  fftw_free(ot);
+  fftw_free(fo);
+}
+
+
 void em_refill_margins(fftw_complex *fdatas0, double *map, long *datatopix, long *indpix, double *psip,
 		       long npix, long ns, long marge, long ndet, long nseg, long iseg_min,
 		       unsigned char *segon, long lnr, double *SpN_all, bool polar, double *polardet,

@@ -1200,6 +1200,9 @@ def make_maps(data, nside, coordinates="G", params=None, comm=None, nthreads=Non
     return res
 
 
+_REFILL_STALL_PASSES, _REFILL_STALL_FACTOR = 20, 2.0  # refill_tol: stagnation rule, as the C++ -Y
+
+
 def _make_maps_refill(data, nside, coordinates, params, comm, nthreads, verbose):
     """make_maps with Gaps.refill_iterations: a first solve with the
     conditional fills from the TOD (m' = 0) and their unknowns, then up to
@@ -1207,8 +1210,8 @@ def _make_maps_refill(data, nside, coordinates, params, comm, nthreads, verbose)
     the previous maps, without unknowns, each starting from the previous
     solution; with refill_tol, each of these stops at that fraction of its
     starting residual, and the last one is the first whose residual after
-    one PCG iteration is <= tol, or, after more than 5 refills, is not 2
-    times below that of 5 refills earlier (stagnation)."""
+    one PCG iteration is <= tol, or, after more than 20 refills, is not 2
+    times below that of 20 refills earlier (stagnation)."""
     data = list(data)
     gaps = params.gaps
     sol = _make_maps(data, nside, coordinates, params, comm, nthreads, verbose)
@@ -1237,11 +1240,12 @@ def _make_maps_refill(data, nside, coordinates, params, comm, nthreads, verbose)
             break
         if gaps.refill_tol:
             first.append(new.residuals[1])
-            if len(first) > 5 and first[-1] > first[-6] / 2:  # stagnation: not yet in the C++ -Y
+            n = _REFILL_STALL_PASSES
+            if len(first) > n and first[-1] > first[-1 - n] / _REFILL_STALL_FACTOR:  # the same rule as the C++ -Y
                 res.converged = False  # even if the PCG of this refill reached tol
                 if verbose and root:
-                    print(f"refill {k + 1}: residual {first[-1]:.3e} after one PCG iteration not 2 times below "
-                          f"that of 5 refills earlier ({first[-6]:.3e}): the last one, not converged")
+                    print(f"refill {k + 1}: residual {first[-1]:.3e} after one PCG iteration not {_REFILL_STALL_FACTOR:g} times below "
+                          f"that of {n} refills earlier ({first[-1 - n]:.3e}): the last one, not converged")
                 break
     res.solve_iterations = counts
     res.fill_iterations = max(fills)

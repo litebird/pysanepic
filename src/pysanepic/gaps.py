@@ -175,8 +175,8 @@ class Gaps:
         fraction of its value at the start of the refill (or at tol), and
         the refills stop after the first one whose norm(r)^2 / norm(b)^2
         after one PCG iteration is <= tol (the previous maps are then the
-        solution), or, after more than 5 refills, is not 2 times below that
-        of 5 refills earlier (stagnation: MapResult.converged is False).
+        solution), or, after more than 20 refills, is not 2 times below that
+        of 20 refills earlier (stagnation: MapResult.converged is False).
         The residuals of every solve are divided by the norm(b)^2 of the
         first one. Fewer PCG iterations for the same maps.
     fill_tol, fill_maxiter : squared relative residual threshold (default

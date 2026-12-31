@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- The refills with `refill_tol` stop on stagnation after more than 20
+  refills (was 5): the residual after one PCG iteration is not 2 times below
+  that of 20 refills earlier. On one year of data with flags and the orbital
+  dipole, it drops by ~20 every 5 refills, by only 6-10 near 1e-15, and 5
+  refills stopped runs that were still converging.
+- The C++ SANEPIC has the same rule in `-Y`, and new options: `-o`
+  (subtraction of the orbital dipole), `-r` (ECM fit of one gain per
+  detector, normalized by the orbital dipole), `-x` (step along the
+  degeneracy of the gains and the maps) and `-V` (maps subtracted before the
+  inpainting of the first iteration).
+
 ## 0.7.0 (2026-12-31)
 
 - **Breaking**: the treatment of the missing samples of a chunk (runs of
