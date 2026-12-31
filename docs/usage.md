@@ -223,7 +223,7 @@ The conventions are the same as litebird_sim:
 
 | Field | Meaning |
 |---|---|
-| `maps` | `(3, npix)` I, Q, U in K (`(1, npix)` with `pol=False`; I not solved with `pol="only"`), RING ordering |
+| `maps` | `(3, npix)` I, Q, U in K (`(1, npix)` with `stokes="I"`; I not solved with `stokes="QU"`), RING ordering |
 | `hit_map` | Number of samples per pixel |
 | `nside`, `coordinates` | Pixelization of the maps |
 | `converged` | Whether the PCG reached `tol` within `maxiter` iterations |
@@ -521,7 +521,7 @@ from the offsets (no memory per sample).
 
 With a rotating HWP the polarization is modulated around
 $4 f_\text{HWP}$, while the intensity, the dipole and the 1/f noise stay at
-lower frequencies. `GLSParameters(pol="only")` with a
+lower frequencies. `GLSParameters(stokes="QU")` with a
 {class}`~pysanepic.HighPassNoise` solves for Q and U alone, with weights that
 are zero below a cutoff: everything unpolarized and slow is removed without
 being modelled, also the structure of I below the pixel size, which leaks into
@@ -536,7 +536,7 @@ from pysanepic import GLSParameters, HighPassNoise, make_maps
 f_hwp = 46 / 60  # Hz
 cutoff = 2 / 3 * f_hwp
 data = [replace(d, noise=HighPassNoise(noise=d.noise, cutoff_hz=cutoff)) for d in data]
-params = GLSParameters(pol="only", pad_s=4 / cutoff)
+params = GLSParameters(stokes="QU", pad_s=4 / cutoff)
 q, u = make_maps(data, nside, params=params).maps[1:]  # maps[0] is hp.UNSEEN
 ```
 

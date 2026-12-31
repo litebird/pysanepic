@@ -1,4 +1,4 @@
-"""Q/U-only maps (GLSParameters(pol="only")) with high-passed weights (HighPassNoise)."""
+"""Q/U-only maps (GLSParameters(stokes="QU")) with high-passed weights (HighPassNoise)."""
 
 import dataclasses
 
@@ -12,7 +12,7 @@ from pysanepic import (GLS, CalibrationParameters, CommonMode, DetectorData, Det
 NSIDE, N, FS, FHWP = 16, 150_000, 19.0, 46 / 60
 BASE = OneOverFNoise(net_ukrts=40.0, fknee_hz=0.02, fmin_hz=1e-5)
 NOISE = HighPassNoise(noise=BASE, cutoff_hz=0.5)
-PARAMS = GLSParameters(pol="only", pad_s=8.0, chunk_s=2000.0, min_pol_rcond=0.1)
+PARAMS = GLSParameters(stokes="QU", pad_s=8.0, chunk_s=2000.0, min_pol_rcond=0.1)
 
 
 def rotated(v, axis, x):
@@ -85,7 +85,7 @@ def test_intensity_removed(sim):
     assert r.iterations < 30
     # the usual maps: the same pixels, a much larger error (here without the drift)
     sky = dataclasses.replace(d, tod=d.tod + i - np.linspace(-5e-3, 5e-3, N), noise=BASE)
-    iqu = make(sky, dataclasses.replace(PARAMS, pol=True, pad_s=0.0))
+    iqu = make(sky, dataclasses.replace(PARAMS, stokes="IQU", pad_s=0.0))
     np.testing.assert_array_equal(iqu.maps[1] == hp.UNSEEN, r.maps[1] == hp.UNSEEN)
     assert error(iqu, qu) > 1e-6
 
@@ -134,7 +134,7 @@ def test_noise_level(sim):
     w = np.random.default_rng(3).normal(0, 40e-6 * np.sqrt(FS), N)
     white = OneOverFNoise(net_ukrts=40.0)
     a = make(dataclasses.replace(d, tod=w + i, noise=HighPassNoise(noise=white, cutoff_hz=0.5))).maps
-    b = make(dataclasses.replace(d, tod=w, noise=white), dataclasses.replace(PARAMS, pol=True, pad_s=0.0)).maps
+    b = make(dataclasses.replace(d, tod=w, noise=white), dataclasses.replace(PARAMS, stokes="IQU", pad_s=0.0)).maps
     seen = a[1] != hp.UNSEEN
     assert 0.9 < a[1:, seen].std() / b[1:, seen].std() < 1.05
 
@@ -184,10 +184,21 @@ def test_high_pass_weights():
         HighPassNoise(noise=BASE, cutoff_hz=5.0).weights(1000, FS)
 
 
+def test_stokes_case(sim):
+    """Lower case is accepted, also when reassigned."""
+    for name in ("IQU", "I", "QU"):
+        assert dataclasses.replace(PARAMS, stokes=name.lower()).stokes == name
+    params = dataclasses.replace(PARAMS)
+    params.stokes = "qu"
+    np.testing.assert_array_equal(make(sim[0], params).maps, make(sim[0]).maps)
+    params.stokes = "i"
+    assert len(make(sim[0], params).maps) == 1
+
+
 def test_errors(sim):
     d, i, _ = sim
-    for bad in ({"pol": "qu"}, {"pad_s": 0.0}, {"gaps": Gaps(unknowns="offset")}, {"subpixel_order": 1}, {"coarse_nside": 1}):
-        with pytest.raises(ValueError, match="pol"):
+    for bad in ({"stokes": "UQ"}, {"stokes": True}, {"pad_s": 0.0}, {"gaps": Gaps(unknowns="offset")}, {"subpixel_order": 1}, {"coarse_nside": 1}):
+        with pytest.raises(ValueError, match="stokes"):
             dataclasses.replace(PARAMS, **bad)
     with pytest.raises(ValueError, match="calibration or sky_model"):
         make_maps([d], NSIDE, params=PARAMS, sky_model=np.zeros((3, 12 * NSIDE**2)))
@@ -195,6 +206,10 @@ def test_errors(sim):
         make_maps([d], NSIDE, params=PARAMS, calibration=CalibrationParameters())
     with pytest.raises(ValueError, match="solve_i"):
         GLS([np.zeros(10, int)], None, [np.ones(6)], solve_i=False)
+    with pytest.raises(TypeError, match="pol"):  # the former name
+        GLSParameters(pol=True)
+    with pytest.warns(UserWarning, match="HighPassNoise"):
+        make_maps([dataclasses.replace(d, noise=BASE)], NSIDE, params=PARAMS)
     r = make(d)
     with pytest.raises(ValueError, match="no I"):
         estimate_noise([d], r)

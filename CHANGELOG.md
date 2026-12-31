@@ -2,7 +2,10 @@
 
 ## Unreleased
 
-- Q/U-only maps for data with a rotating HWP: `GLSParameters(pol="only")` with
+- **Breaking**: `GLSParameters.pol` is replaced by `stokes`, the maps to solve
+  for: `pol=True` is `stokes="IQU"` (default), `pol=False` is `stokes="I"`
+  (also in lower case). The former name is removed, without an alias.
+- Q/U-only maps for data with a rotating HWP: `GLSParameters(stokes="QU")` with
   the new noise model `HighPassNoise`, whose weights are zero below a cutoff
   between the frequencies of the intensity and those of the polarization. The
   intensity (also its structure below the pixel size), the dipole and the 1/f

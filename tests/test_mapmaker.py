@@ -2554,7 +2554,7 @@ def _dense_gls(pix, psi, cinv, npix, pol=True):
 
 
 def test_intensity_only():
-    """pol=False: (1, npix) maps, the intensity of an unpolarized sky recovered
+    """stokes="I": (1, npix) maps, the intensity of an unpolarized sky recovered
     with make_maps, and GLS without angles."""
     from pysanepic import GLS, one_over_f_weights
 
@@ -2563,7 +2563,7 @@ def test_intensity_only():
     sky = random_sky(rng, nside)
     sky[1:] = 0
     data = four_detectors(n, fs, rng, sky, nside)
-    r = make_maps(data, nside, coordinates="E", params=GLSParameters(chunk_s=1200.0, pol=False, tol=1e-24))
+    r = make_maps(data, nside, coordinates="E", params=GLSParameters(chunk_s=1200.0, stokes="I", tol=1e-24))
     seen = r.maps[0] != hp.UNSEEN
     assert r.maps.shape == (1, 12 * nside**2)
     assert np.abs(r.maps[0, seen] - sky[0, seen]).max() < 1e-10 * np.abs(sky[0]).max()
