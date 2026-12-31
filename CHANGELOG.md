@@ -1,48 +1,86 @@
 # Changelog
 
-## Unreleased
+## 0.7.0 (2026-12-31)
 
 - **Breaking**: the treatment of the missing samples of a chunk (runs of
   flagged samples shorter than `split_gap_s`, padding margins) is one
   setting, `GLSParameters.gaps = Gaps(...)` (new module `pysanepic.gaps`,
-  formerly `gapfill`), with three independent choices and the refills:
-  - `unknowns`, what the GLS fits on the flagged samples: `"sample"`
-    (default, formerly `flag_method="marginalize"`), `"offset"`,
-    `Polynomial(ncoeff=...)` (formerly `ACTCuts`, `"act"`) or `None` (no
-    unknowns, formerly `GapFill`);
-  - `fill`, their TOD: `"zero"` (default), `"linear"` (formerly
-    `GapFill(mode="local_white")`), `"conditional_mean"` (formerly
-    `GapFill(mode="conditional_mean")`, and with `unknowns="offset"` the
-    former `flag_method="inpaint"`) or `"conditional_draw"` (formerly
-    `GapFill(mode="constrained")`);
-  - `margin_fill`, the TOD of the margins: `"zero"` (default), `"extrapolate"`
-    or `"conditional_mean"` (formerly `pad_fill="inpaint"`);
-  - `refill_iterations` and `refill_tol` (formerly `pad_iterations` and
-    `pad_reduce`, now the fraction 1 / pad_reduce), and the options of the
-    conditional fills `fill_tol`, `fill_maxiter`, `fill_preconditioner` and
-    `seed`.
-  Removed: `GLSParameters.flag_method`, `pad_fill`, `pad_iterations`,
-  `pad_reduce`, the classes `ACTCuts` and `GapFill`, no aliases. Each value
-  has one name; a misspelt one suggests the closest, and the combinations
-  that are not allowed (e.g. a random fill with unknowns, a seed without a
-  random fill, a conditional fill of the runs with margins not filled in the
-  same way) raise ValueError. `MapResult.pad_iterations` and
-  `gap_fill_iterations` are now `solve_iterations` (always set: one element
-  without refills) and `fill_iterations`.
-  Behaviour changes: the random fills have one stream per chunk
+  formerly `gapfill`). The former names are removed, without aliases:
+
+  | 0.6.6 | 0.7.0 |
+  |---|---|
+  | `flag_method="marginalize"` | `Gaps()` (default) |
+  | `flag_method="offset"` | `Gaps(unknowns="offset")` |
+  | `flag_method=ACTCuts(ncoeff)`, `"act"` | `Gaps(unknowns=Polynomial(ncoeff))` |
+  | `GapFill(mode="local_white")` | `Gaps(unknowns=None, fill="linear")` |
+  | `GapFill(mode="conditional_mean")` | `Gaps(unknowns=None, fill="conditional_mean")` |
+  | `GapFill(mode="constrained")` | `Gaps(unknowns=None, fill="conditional_draw")` |
+  | `GapFill(tol, maxiter, preconditioner, seed)` | `Gaps(fill_tol, fill_maxiter, fill_preconditioner, seed)` |
+  | `pad_fill="zeros"`, `"extrapolate"` | `Gaps(margin_fill="zero")`, `"extrapolate"` |
+  | `MapResult.gap_fill_iterations` | `MapResult.fill_iterations` |
+
+  With padding, a conditional `fill` needs `margin_fill="conditional_mean"`.
+  A misspelt value suggests the closest one, and the combinations that are
+  not allowed raise ValueError. (#98)
+
+- **Breaking**, low-level `GLS`: `flag_method`, `act_ncoeff` and
+  `flag_sampling_rate_hz` are removed. The runs of samples fitted by
+  polynomials are given explicitly (`polynomials`, `(start, stop, ncoeff)`
+  per chunk); the new label `NO_UNKNOWNS` marks the samples without unknowns,
+  whose TOD is used; the TOD is used as given and must be finite (the flagged
+  samples are no longer set to 0 by the GLS). (#96, #98)
+
+- Changes in the results: the random fills have one stream per chunk
   (`default_rng([seed, rank, chunk])`), so the realizations differ from
-  before; the margins of a DetectorGroup are filled jointly with its common
+  0.6.6; the margins of a DetectorGroup are filled jointly with its common
   modes; the samples out of the calibration masks always have one unknown
-  each, whatever `gaps` (with `"offset"` they had one per run). The other
-  maps are identical to the previous version (checked on 23 cases, serial
-  and with 2 MPI ranks).
-  Low-level `GLS`: `flag_method`, `act_ncoeff`, `flag_sampling_rate_hz` and
-  `use_flagged_tod` are removed; the label `EXCLUDED` is now `NO_UNKNOWNS`
-  (samples with no unknowns, the filled TOD used), the polynomial runs are
-  given explicitly (`polynomials`, `(start, stop, ncoeff)` per chunk), the
-  TOD is used as given (it must be finite: the flagged samples are no longer
-  set to 0 by the GLS), and `solve(reduce=...)` is `rtol`. The entries below
-  use the former names.
+  each, whatever `gaps` (with `"offset"` they had one per run). (#98)
+
+- New conditional fills. `Gaps(margin_fill="conditional_mean")`: the margins
+  of a padded chunk are the mean of the noise conditional on the chunk, with
+  the N^-1 of the GLS, solved by the CG of `conditional_gap_fill`.
+  `Gaps(unknowns="offset", fill="conditional_mean")`: the runs of flagged
+  samples too, in the same CG, with one intensity-only unknown each. The
+  fills run in threads, one chunk each. (#96, #97, #98)
+
+- New `Gaps.refill_iterations`: solves after the first, with the samples of
+  the conditional fills filled again from the TOD minus the sky of the
+  previous maps, without unknowns, each starting from the previous solution.
+  They remove the bias of the fill (the sky signal filled as noise) and keep
+  its lower large-scale noise: on one year of one LiteBIRD-like detector
+  (4 Hz, nside 256, fknee 100 mHz, alpha 2, 4 h margins) two of them bring the
+  error of noiseless maps from ~5e-2 µK rms to that of unpadded chunks (~1e-4
+  µK), with the noise BB spectrum still ~60 times below that of unpadded
+  chunks at l = 2. `MapResult.solve_iterations` has the PCG iterations of
+  every solve. Not with calibration, sky_model, templates or subpixel_order.
+  (#96, #97, #98)
+
+- New `Gaps.refill_tol`: each refill stops when its residual is this fraction
+  of its start, and the refills stop after the first whose residual after one
+  PCG iteration is <= `tol`, or, with `MapResult.converged` False, when they
+  stagnate (after more than 5 refills, that residual is not 2 times below the
+  one of 5 refills earlier; the constants may change, #101). The residuals
+  are divided by |b|^2 of the first solve (`GLS.solve(bb=...)`,
+  `info["bb"]`; `GLS.solve(rtol=...)`). (#97, #98)
+
+- The C++ SANEPIC (`cpp/`) has the same: `-q 2` (margins filled with the
+  conditional mean), `-G <ext>` (the flagged samples too), `-y <n>` (refills)
+  and `-Y <f>` (`refill_tol = 1 / f`, without the stop by stagnation). On one
+  year of 4 detectors at 0.5 Hz the two codes take the same PCG iterations at
+  every refill and give the same maps to 3e-6 µK. Also new: `-W <map prefix>`
+  (one refill from maps on disk), `-S <n>` (maps written every n refills),
+  `-T` (PCG stop criterion) and `-t` (maximum of PCG iterations). The margin
+  pixels are now intensity only, as in pysanepic (113 PCG iterations instead
+  of 153 on one year). Fixed: the margin offsets set to 0 (`-q 1`) were the
+  wrong pixels when the sky is not fully covered. (#96, #97)
+
+- New `hwpss_templates` and `hwpss_tods`: templates of the HWP synchronous
+  signal, cos and sin of the harmonics of the HWP angle, with amplitudes per
+  `DetectorData` and period, drifting linearly in each period (`drift`).
+  New `Template(unsolved_pol=True)`, which they use: the template is applied
+  also to the samples in pixels whose Q/U are not solved, instead of leaving
+  its signal in their TOD (for `GLS`, a fourth element True in the entry of
+  `templates`). (#99)
 
 - Faster map-making with calibration, templates and `subpixel_order`, with the
   same results within the PCG tolerance:
@@ -58,105 +96,25 @@
     lists of the samples of each thread;
   - the sub-pixel terms of the gain template in threads.
   With `verbose`, the time of the maps is printed after the table of the last
-  solve.
-
-- New `hwpss_templates` and `hwpss_tods`: templates of the HWP synchronous
-  signal, cos and sin of the harmonics of the HWP angle, with amplitudes per
-  `DetectorData` and period, drifting linearly in each period (`drift`).
-  New `Template(unsolved_pol=True)`, which they use: the template is applied
-  also to the samples in pixels whose Q/U are not solved, instead of leaving
-  its signal in their TOD (for `GLS`, a fourth element True in the entry of
-  `templates`).
-
-- New `flag_method="inpaint"`: each run of flagged samples of a chunk gets
-  one intensity-only unknown and is inpainted like the margins, in the same CG
-  (the conditional mean of the noise given the other samples), at the first
-  solve; with `pad_iterations`, the runs are then inpainted from the TOD minus
-  the previous maps and have no unknowns, so that the global iterations
-  converge to the GLS without the flagged samples. Works without margins too.
-  New `GLSParameters.pad_reduce` (0 or a factor > 1): each global iteration
-  after the first stops when its residual is that factor below its start,
-  the last one being the first whose residual after one PCG iteration is
-  <= tol. The residuals of every solve are divided by |b|^2 of the first one
-  (`GLS.solve(bb=...)`, `info["bb"]`), as SANEPIC's var00. The padding
-  inpainting runs in threads, one chunk each, on an FFT circle where the two
-  margins are one gap (~30 % fewer CG iterations); `conditional_gap_fill`
-  with `nthreads=1` no longer uses numba's parallel kernels, so it can run in
-  several Python threads at once.
-  The C++ SANEPIC has the same: `-G <ext>` reads flag_<det><ext>.bi (one byte
-  per sample) and gives each run of flagged samples of a segment an I-only
-  virtual pixel, inpainted with the margins (`-q 2`); `-y` then inpaints them
-  from d - P m' with the pixels fixed to 0. `-Y <f>`: the PCG of each global
-  iteration stops when var_n < var0 / f, and the global iterations stop after
-  the one whose criterion at iter = 0 is <= `-T`. `-S <n>`: with `-y`, the maps
-  are written for every n-th global iteration only, and the last. The margin
-  pixels are now intensity only, as in pysanepic (their Q/U, with the Jacobi
-  Q = U = I/2, slowed the PCG: 153 iterations instead of 113 on one year).
-  On one year of 4 detectors at 0.5 Hz (nside 128, 4 h margins, runs of
-  15-30 s every 5 min, 7 % flagged, pad_reduce / -Y 30) the two codes take the
-  same PCG iterations at every global iteration (114/113, then 7, 9, 8, ...,
-  27 global iterations, 340 in all) and give the same maps to 3e-6 uK, with
-  pysanepic on 4 MPI ranks as with threads (1e-10 uK); the B-mode residual of
-  noiseless maps goes from the lensing level (iteration 0) to ~1e-16 uK^2.
-
-- New `GLSParameters.pad_iterations`, with `pad_fill="inpaint"`: global
-  iterations after the first solve. Each one inpaints the margins
-  conditionally on the TOD minus the sky of the previous maps m',
-  -[N^-1]_xx^-1 [N^-1]_xy (y - P m'), so that they hold the noise alone,
-  fixes the margin offsets to 0 (no virtual pixels: their samples get the new
-  GLS label `EXCLUDED`, outside the maps but with their TOD used) and starts
-  the PCG from the previous solution. It removes the bias of the inpainting
-  (the sky signal inpainted as noise) and keeps its lower large-scale noise.
-  `MapResult.pad_iterations` gives the PCG iterations of each solve. Not with
-  calibration, sky_model, templates or subpixel_order.
-  The C++ SANEPIC has the same iterations with `-y <n>` (with `-q 2`), in
-  its outer loop (that of the recalibration): the data stay in memory (each
-  segment is read back from its FFT), the margins are inpainted again from
-  d - P m', the margin pixels fixed to 0 and the PCG started from the
-  previous map; the maps of iteration k are `map_*_<tag>_<k+1>`. On one year
-  of 4 detectors it gives the maps of separate runs to 1e-12 uK, with the
-  same chi2 at each PCG iteration. `-W <map prefix>` does one iteration from
-  maps on disk (with `-I` for the warm start). New options `-T` (PCG stop criterion, default 1e-15) and `-t` (maximum
-  of PCG iterations, default 2000). Fixed in the C++: the margin offsets set
-  to 0 (`-q 1`) were the wrong pixels when the sky is not fully covered.
-  On one year of one LiteBIRD-like detector (4 Hz, nside 256, fknee 100 mHz,
-  alpha 2, 4 h margins) two iterations bring the error of noiseless maps from
-  ~5e-2 µK rms to that of unpadded chunks (~1e-4 µK), with the noise BB
-  spectrum still ~60 times below that of unpadded chunks at l = 2.
-
-- New `pad_fill="inpaint"`, besides `"zeros"` and `"extrapolate"`: the
-  margins of a padded chunk are the mean of the noise conditional on the chunk,
-  x = -[N^-1]_xx^-1 [N^-1]_xy y, with the N^-1 of the GLS (the FFT grid of the
-  padded chunk) and the flagged samples not conditioned on, solved by the CG
-  of `conditional_gap_fill`.
-  The C++ SANEPIC has the same inpainting with `-q 2` (`cpp/src/inpaint.h`;
-  its N^-1 is circulant on the padded segment, so the two margins are one
-  gap); `-q 0`, its linear extrapolation, stays the default and `-q 1` zeros.
+  solve. On one node of Leonardo (4 detectors, 48 days, nside 512,
+  `subpixel_order=2`, daily gains and 6 templates) the GLS takes 32-48% less
+  time. (#100)
 
 - Calibration: the iterations after the first start the PCG from the
   unknowns of the flagged samples of the previous one (`GLS.solve`
   `flags0`, and its `info["flags"]`), not only from its map. In the e2e
   calibration (16 detectors, one year) the second solve takes 32 PCG
-  iterations instead of 42.
+  iterations instead of 42. (#92)
 
-- The unknowns of the flagged samples (`flag_method="marginalize"`, and the
-  samples out of the gain mask) have a new default preconditioner,
+- The unknowns of the flagged samples (`Gaps(unknowns="sample")`, and
+  the samples out of the gain mask) have a new default preconditioner,
   `GLSParameters.flag_preconditioner="sine"` (and GLS
   `flag_preconditioner`): each run of more than 32 flagged samples gets
   the inverse of its block of N^-1 approximated with the DST-I, as in
-  `GapFill`; `"diagonal"` is the previous one. Same solutions; in the e2e
-  calibration the first solve keeps its 49 iterations (+2.8 s each), the
+  `conditional_gap_fill`; `"diagonal"` is the previous one. Same solutions; in
+  the e2e calibration the first solve keeps its 49 iterations (+2.8 s each), the
   second takes 18 instead of 32, 3093 s instead of 3498 s for the two
-  (3965 s with neither change).
-
-- `flag_preconditioner="sine"` keeps the diagonal for runs whose unknowns
-  are also used by other samples of the chunk (same labels in two runs,
-  `GLS` only: `make_maps` never makes them), where the sine was not a block
-  of the system and slowed the PCG down. `solve` checks the size of `flags0`
-  first, also on ranks without flagged samples, and makes the first product
-  of the PCG and `verbose` collective: `flags0` with `x0=None` and a rank
-  without flagged samples, or `verbose` on rank 0 only, no longer hang
-  (#93).
+  (3965 s with neither change). (#92, #94)
 
 ## 0.6.6 (2026-11-10)
 
