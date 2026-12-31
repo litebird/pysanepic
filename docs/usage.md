@@ -105,7 +105,7 @@ lengths, integer pixels within $[0, 12\,n_\text{side}^2)$, valid `nside` and
 | `pol_angle_rad` | Polarization angle of the detector [rad] |
 | `pol_efficiency` | Polarization efficiency γ (default 1) |
 | `sampling_rate_hz` | Sampling rate [Hz] |
-| `noise` | The noise model: a `OneOverFNoise` or a `TabulatedNoise`, see below |
+| `noise` | The noise model: a `OneOverFNoise` or a `TabulatedNoise`, see below, or a `HighPassNoise` ([Q/U-only maps](#qu-only-maps)) |
 | `flags` | Boolean array like `tod`, `True` for samples to exclude, or `None`; see [flagged samples](parameters.md#flagged-samples-and-margins) |
 | `name` | The detector, or `None`: {func}`~pysanepic.estimate_noise` averages the spectrum over the `DetectorData` with the same name |
 | `dipole` | The dipole signal in the TOD [K], like `tod`, or `None`; needed for [calibration](#calibration) |
@@ -223,7 +223,7 @@ The conventions are the same as litebird_sim:
 
 | Field | Meaning |
 |---|---|
-| `maps` | `(3, npix)` I, Q, U in K (`(1, npix)` with `pol=False`), RING ordering |
+| `maps` | `(3, npix)` I, Q, U in K (`(1, npix)` with `stokes="I"`; I not solved with `stokes="QU"`), RING ordering |
 | `hit_map` | Number of samples per pixel |
 | `nside`, `coordinates` | Pixelization of the maps |
 | `converged` | Whether the PCG reached `tol` within `maxiter` iterations |
@@ -516,6 +516,55 @@ from the offsets (no memory per sample).
   product and preconditioner (8x8 blocks with polarization): 1.15x the GLS
   time of the gradient only with 1/f noise, 1.29x with calibration (the PCG
   of the second calibration iteration took 65 iterations instead of 34).
+
+## Q/U-only maps
+
+With a rotating HWP the polarization is modulated around
+$4 f_\text{HWP}$, while the intensity, the dipole and the 1/f noise stay at
+lower frequencies. `GLSParameters(stokes="QU")` with a
+{class}`~pysanepic.HighPassNoise` solves for Q and U alone, with weights that
+are zero below a cutoff: everything unpolarized and slow is removed without
+being modelled, also the structure of I below the pixel size, which leaks into
+Q/U in the I/Q/U maps. The idea is that of POMME
+([Sohn et al. 2026](https://arxiv.org/abs/2606.31720)), with a smooth filter in
+Fourier space in place of the mean over short intervals.
+
+```python
+from dataclasses import replace
+from pysanepic import GLSParameters, HighPassNoise, make_maps
+
+f_hwp = 46 / 60  # Hz
+cutoff = 2 / 3 * f_hwp
+data = [replace(d, noise=HighPassNoise(noise=d.noise, cutoff_hz=cutoff)) for d in data]
+params = GLSParameters(stokes="QU", pad_s=4 / cutoff)
+q, u = make_maps(data, nside, params=params).maps[1:]  # maps[0] is hp.UNSEEN
+```
+
+- **Cutoff**: the weights grow from 0 at `cutoff_hz` to those of the noise
+  model at twice that. The intensity reaches a few times
+  $v / (2\pi\sigma)$, with $v$ the scan speed and $\sigma$ that of the beam:
+  0.2 Hz for 0.26°/s and 30′ (FWHM). The polarization is not biased by the
+  filter, which is in the model; a cutoff too close to $4 f_\text{HWP}$
+  increases the noise.
+- **Margins**: the intensity of the first and last samples of a chunk differs,
+  and the FFT would join them with a jump. `pad_s` > 0 is needed: here each
+  sample of the margins has its own unknown. Largest error of Q/U with a
+  drift of 5 mK at the ends of the TOD and a cutoff of 0.5 Hz: 0.3 µK with
+  4 s, 0.01 µK with 6 s, 0.3 nK with 8 s = 4 / cutoff.
+- **Flagged samples**: one unknown each (the default `Gaps()`, the only one
+  allowed). Runs longer than 2 `pad_s` split the chunk, except in a
+  `DetectorGroup`, where long gaps make the PCG slow.
+- **What is left**: the structure of the polarization below the pixel size;
+  whatever is unpolarized but at $4 f_\text{HWP}$, e.g. the HWP synchronous
+  signal, to fit with {func}`~pysanepic.hwpss_templates` (harmonics below the
+  cutoff are already removed).
+- **Not possible**: I, hence the calibration on the dipole, `sky_model`
+  and {func}`~pysanepic.estimate_noise` from these maps. Calibrate the TOD and
+  estimate the noise with I/Q/U maps first.
+
+In a noiseless test with one detector (LiteBIRD-like scan of 15 hours, 19 Hz, HWP at
+46 rpm, nside 64, CMB intensity only with a 30′ beam) the spurious Q/U are
+0.035 µK rms, against 0.80 µK in the I/Q/U maps, with the same white noise.
 
 ## Templates
 

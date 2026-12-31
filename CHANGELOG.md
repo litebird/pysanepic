@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+- **Breaking**: `GLSParameters.pol` is replaced by `stokes`, the maps to solve
+  for: `pol=True` is `stokes="IQU"` (default), `pol=False` is `stokes="I"`
+  (also in lower case). The former name is removed, without an alias.
+- Q/U-only maps for data with a rotating HWP: `GLSParameters(stokes="QU")` with
+  the new noise model `HighPassNoise`, whose weights are zero below a cutoff
+  between the frequencies of the intensity and those of the polarization. The
+  intensity (also its structure below the pixel size), the dipole and the 1/f
+  noise are removed without being modelled; I is not solved. After the idea of
+  Sohn et al. 2026 (arXiv:2606.31720). Low-level `GLS`: `solve_i=False` and
+  `flag_preconditioner="dense"`, the exact inverse of the block of N^-1 of each
+  run of up to 1024 flagged samples.
+
 ## 0.7.0 (2026-12-31)
 
 - **Breaking**: the treatment of the missing samples of a chunk (runs of
