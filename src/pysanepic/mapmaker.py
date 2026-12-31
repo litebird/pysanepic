@@ -191,6 +191,40 @@ class OneOverFNoise:
         return one_over_f_weights(ns, fs, sigma, self.fknee_hz, self.alpha, self.fmin_hz, self.model)
 
 
+@dataclass(frozen=True, kw_only=True)
+class HighPassNoise:
+    """The noise model `noise` with its weights (the inverse PSD) set to zero
+    at low frequency, for the Q/U maps of GLSParameters(pol="only"): 0 below
+    `cutoff_hz`, those of `noise` above 2 `cutoff_hz`, times 3 x^2 - 2 x^3 in
+    between (x = f / cutoff_hz - 1). All the signals below `cutoff_hz` are
+    then removed from the maps, whatever they are: 1/f noise, dipole, the
+    intensity of the sky, also its structure below the pixel size. The
+    polarization is not biased: what the filter removes of it is in the
+    model, and costs only noise.
+
+    With a rotating HWP the polarization is around 4 f_hwp and the intensity
+    below ~v / (2 pi sigma) (v the scan speed, sigma that of the beam), times
+    a few: `cutoff_hz` between the two, e.g. 2/3 f_hwp (0.5 Hz for a HWP at 46
+    rpm). The closer to 4 f_hwp, the larger the white noise of the maps.
+    Without a HWP the intensity and the polarization have the same
+    frequencies: do not use it.
+    """
+
+    noise: "OneOverFNoise | TabulatedNoise"
+    cutoff_hz: float
+
+    def __post_init__(self):
+        if not (np.isfinite(self.cutoff_hz) and self.cutoff_hz > 0):
+            raise ValueError(f"HighPassNoise.cutoff_hz must be finite and > 0, not {self.cutoff_hz!r}")
+
+    def weights(self, ns, fs):
+        """Inverse PSD of `noise` on the rfft grid of a chunk of ns samples at fs [Hz], high-passed."""
+        if 2 * self.cutoff_hz >= fs / 2:
+            raise ValueError(f"HighPassNoise: 2 cutoff_hz = {2 * self.cutoff_hz} Hz must be below the Nyquist frequency, {fs / 2} Hz")
+        x = np.clip(np.fft.rfftfreq(ns, 1 / fs) / self.cutoff_hz - 1, 0, 1)
+        return self.noise.weights(ns, fs) * (x * x * (3 - 2 * x))
+
+
 @dataclass(frozen=True, kw_only=True, eq=False)
 class TabulatedNoise:
     """Noise of a detector given by a tabulated one-sided PSD `psd` [K^2/Hz] at
@@ -227,9 +261,10 @@ class DetectorData:
     `a` that angle; with calibration, d = g (I + pol_efficiency (Q cos 2a +
     U sin 2a) + dipole) + noise (see :class:`CalibrationParameters`).
 
-    noise: the noise model, a :class:`OneOverFNoise` or a
-    :class:`TabulatedNoise` (any object with a `weights(ns, fs)` method giving
-    the inverse PSD on the rfft grid of a chunk), with the TOD in K.
+    noise: the noise model, a :class:`OneOverFNoise`, a
+    :class:`TabulatedNoise` or a :class:`HighPassNoise` (any object with a
+    `weights(ns, fs)` method giving the inverse PSD on the rfft grid of a
+    chunk), with the TOD in K.
 
     name: the detector, optional: estimate_noise averages the spectrum over
     all the DetectorData with the same name (e.g. the days of a detector).
@@ -327,8 +362,8 @@ class MapResult:
     Attributes
     ----------
     maps : (3, npix) I/Q/U in K, or (1, npix) if pol=False; RING ordering,
-        hp.UNSEEN where not solved. With calibration: from the calibrated TOD,
-        DetectorData.dipole subtracted.
+        hp.UNSEEN where not solved (I everywhere if pol="only"). With
+        calibration: from the calibrated TOD, DetectorData.dipole subtracted.
     hit_map : number of samples per pixel.
     nside, coordinates : pixelization of the maps.
     iterations : number of PCG iterations.
@@ -420,7 +455,19 @@ class GLSParameters:
         unknowns and their fill) and the padding margins (their fill), and
         the refills. Default Gaps(): one unknown per flagged sample (the
         exact GLS without them) and zero margins.
-    pol : solve for I/Q/U (True) or I only.
+    pol : solve for I/Q/U (True), I only (False) or Q/U only ("only"). With
+        "only" the intensity is not in the model and is lost (I is
+        hp.UNSEEN): the weights must remove it, so it needs a rotating HWP
+        and DetectorData.noise a :class:`HighPassNoise`. Q/U are solved in the
+        same pixels as with True. Each sample of the margins has an unknown
+        of its own, so that the jump of the intensity between the ends of a
+        chunk does not leak into Q/U: pad_s must be > 0, ~4 / cutoff_hz (8 s
+        for 0.5 Hz). Needs the default `gaps`, coarse_nside 0 or None (there
+        is no coarse level) and subpixel_order 0; not with calibration or
+        sky_model (calibrate the TOD first). The runs of flagged samples
+        longer than 2 pad_s split the chunk (whatever split_gap_s), and the
+        unknowns of the others have the "dense" preconditioner of GLS
+        (flag_preconditioner is not used).
     preconditioner : "block" (3x3 I/Q/U block per pixel) or "jacobi" (SANEPIC's).
     min_pol_rcond : Q/U are solved only in pixels whose polarization-angle
         coverage gives a reciprocal condition number >= this value (0: no
@@ -509,7 +556,7 @@ class GLSParameters:
     chunk_s: float = 3600.0
     pad_s: float = 0.0
     gaps: Gaps = field(default_factory=Gaps)
-    pol: bool = True
+    pol: bool | str = True
     preconditioner: str = "block"
     min_pol_rcond: float = 1e-2
     tol: float = 1e-12
@@ -532,6 +579,15 @@ class GLSParameters:
         if not (np.isfinite(self.pad_s) and self.pad_s >= 0):
             raise ValueError(f"GLSParameters.pad_s must be >= 0, not {self.pad_s!r}")
         self.gaps._check(self.pad_s, self.subpixel_order)
+        if isinstance(self.pol, str):
+            if self.pol != "only":
+                raise ValueError(f"GLSParameters.pol must be True, False or 'only', not {self.pol!r}")
+            if not self.pad_s > 0:
+                raise ValueError("GLSParameters(pol='only') needs pad_s > 0, ~4 / HighPassNoise.cutoff_hz (e.g. 8 s)")
+            if self.gaps != Gaps():
+                raise ValueError("GLSParameters(pol='only') needs the default Gaps(): the intensity in the gaps is not modelled")
+            if self.subpixel_order or self.coarse_nside:
+                raise ValueError("GLSParameters(pol='only') has no I: subpixel_order must be 0 and coarse_nside 0 or None")
         if self.flag_preconditioner not in ("diagonal", "sine"):
             raise ValueError(f"GLSParameters.flag_preconditioner must be 'sine' or 'diagonal', not {self.flag_preconditioner!r}")
         if self.full_maps not in ("node", "rank"):
@@ -561,10 +617,11 @@ class GLSParameters:
             "angle_dtype": self.angle_dtype,
             "fft_dtype": self.fft_dtype,
             "template_dtype": self.template_dtype,
-            "coarse": None if nc is None else _coarse_pixels(nside, nc) if nc else _monopole_pixel(nside),
+            "solve_i": self.pol != "only",
+            "coarse": None if nc is None or self.pol == "only" else _coarse_pixels(nside, nc) if nc else _monopole_pixel(nside),
             "subpixel_order": self.subpixel_order,
             "full_maps": self.full_maps,
-            "flag_preconditioner": self.flag_preconditioner,
+            "flag_preconditioner": "dense" if self.pol == "only" else self.flag_preconditioner,
         }
 
 
@@ -1104,6 +1161,8 @@ def make_maps(data, nside, coordinates="G", params=None, comm=None, nthreads=Non
             raise ValueError(f"templates[{k!r}].sky as maps needs sum_zero=True: the common part of its amplitudes "
                              "is the map itself (pass alm to fit it)")
     params = GLSParameters() if params is None else params
+    if params.pol == "only" and (calibration is not None or sky is not None):
+        raise ValueError("GLSParameters(pol='only') is not implemented with calibration or sky_model")
     gaps = params.gaps
     if gaps.refill_iterations:
         if calibration is not None or sky is not None or tmpls:
@@ -1756,6 +1815,8 @@ class _ChunkBuilder:
             det = (_DetectorTOD(d.tod, d.flags, None) if fit is None
                    else self._detector_tod(d, j, pix, angle, loc, offsets, sample, sampled))
         gap = params.split_gap_s * d.sampling_rate_hz if split else np.inf
+        if params.pol == "only" and split:  # the weights of HighPassNoise couple samples closer than that only
+            gap = min(gap, 2 * params.pad_s * d.sampling_rate_hz)
         chunks = _chunk_bounds(len(d.tod), max(1, int(round(params.chunk_s * d.sampling_rate_hz))))
         out = det.flags if det.masked is None else det.masked if det.flags is None else det.flags | det.masked
         pieces = [piece for c in chunks for piece in _split_at_gaps(*c, out, gap)]
@@ -1899,12 +1960,13 @@ class _ChunkBuilder:
                 self.gx.append(_padded(offsets[0], a, b, m, dtype))
                 self.gy.append(_padded(offsets[1], a, b, m, dtype))
             virtual = None  # the labels of the offsets of the margins (unique across ranks), or no unknowns
-            if m and self.gaps._margin_offsets(self.refilling):
+            if m and params.pol != "only" and self.gaps._margin_offsets(self.refilling):
                 left = self.npix + 2 * (self.n_virtual * self.size + self.rank)
                 self.n_virtual += 1
                 virtual = (left, left + 1)
             p, runs = _chunk_labels(self.gaps, pix[a:b].astype(np.int32), None if det.flags is None else det.flags[a:b],
-                                    None if det.masked is None else det.masked[a:b], m, fs, self.refilling, virtual)
+                                    None if det.masked is None else det.masked[a:b], m, fs, self.refilling, virtual,
+                                    margin_samples=params.pol == "only")
             self.pix.append(p)
             self.polys.append(runs)
 
@@ -2342,6 +2404,9 @@ def estimate_noise(data, result, chunk_s=86400.0, nbins=60, fit=None, comm=None,
     the scan), so iterating make_maps / estimate_noise once is usually enough.
     """
     nthreads = resolve_nthreads(nthreads)
+    if len(result.maps) == 3 and np.all(result.maps[0] == hp.UNSEEN) and np.any(result.maps[1] != hp.UNSEEN):
+        raise ValueError("estimate_noise: the maps have no I (GLSParameters.pol='only'), which would be taken as noise: "
+                         "use I/Q/U maps")
     model = _TODModel.from_result(result, nthreads, comm)
     acc = {}  # name -> [fs, sum of P per bin, count per bin, sum of log f per bin]
     gacc = {}  # names of a group -> [fs, sum of the cross-spectra per bin, count, sum of log f]

@@ -9,7 +9,7 @@ so new options need no change on the litebird_sim side.
 |---|---|---|
 | `chunk_s` | 3600 | $N^{-1}$ is applied on chunks of this duration [s]; longer chunks capture lower frequencies |
 | `pad_s` | 0 | Padding added on both sides of each chunk [s], so that the FFT wrap-around falls outside the data; each margin is fitted by an offset not included in the maps, its TOD is `gaps.margin_fill`. See [padding](#padding) |
-| `pol` | `True` | Solve for I, Q, U, or I only |
+| `pol` | `True` | Solve for I, Q, U; `False`: I only; `"only"`: Q, U only, see [Q/U-only maps](usage.md#qu-only-maps) |
 | `min_pol_rcond` | 1e-2 | Q/U are solved only in pixels whose polarization-angle coverage has a reciprocal condition number ≥ this (and ≥ 4 hits); elsewhere only I. 0 disables the check, as in SANEPIC |
 | `preconditioner` | `"block"` | `"block"`: exact 3×3 I/Q/U block of $P^T N^{-1} P$ per pixel; `"jacobi"`: original SANEPIC |
 | `tol`, `maxiter` | 1e-12, 2000 | The PCG stops when $\lvert r\rvert^2/\lvert b\rvert^2 <$ `tol` or after `maxiter` iterations |
