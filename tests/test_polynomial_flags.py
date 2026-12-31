@@ -1,12 +1,26 @@
-"""Compressed ACT cut model: independent dense GLS and limiting cases."""
+"""Polynomial unknowns of the runs of flagged samples (the compressed cut
+model of ACT): independent dense GLS and limiting cases."""
 
 import dataclasses
 
 import numpy as np
 import pytest
 
-from pysanepic import ACTCuts, DetectorData, GapFill, GLS, GLSParameters, OneOverFNoise, Pointing, make_maps, one_over_f_weights
-from pysanepic.gls import _act_ncoeff
+from pysanepic import DetectorData, Gaps, GLS, GLSParameters, OneOverFNoise, Pointing, Polynomial, make_maps, one_over_f_weights
+from pysanepic.gaps import _flag_runs
+
+
+def _act_ncoeff(lengths, fs, rule=None):
+    return Polynomial(ncoeff=rule)._counts(lengths, fs)
+
+
+def _polynomials(labels, fs, rule=None):
+    """GLS.polynomials: one polynomial per run of negative labels of each chunk."""
+    out = []
+    for p in np.atleast_2d(labels):
+        starts, stops = _flag_runs(p < 0)
+        out.append(np.column_stack([starts, stops, _act_ncoeff(stops - starts, fs, rule)]))
+    return out
 
 
 def test_act_coefficient_counts():
@@ -79,12 +93,12 @@ def test_act_dense_gls(pol, nthreads, grouped, rule):
     g = GLS(labels, psi, w, min_pol_rcond=0, angle_dtype=np.float64, fft_lengths=nfft,
             common_modes=common, templates=[(k, values[k, :, 0], 0) for k in range(nc)],
             shared_templates=[(k, values[k, :, 1], 0) for k in range(nc)],
-            template_dtype=np.float64, nthreads=nthreads, flag_method="act", flag_sampling_rate_hz=fs, act_ncoeff=rule)
+            template_dtype=np.float64, nthreads=nthreads, polynomials=_polynomials(labels, fs, rule))
     assert g.nflag == ncoef < flags.sum()
     assert g._locprec.size == ncoef + 2
     assert np.array_equal(labels, np.where(flags, -1, pix))  # no caller mutation
     assert sum(cut.nbytes for cut in g._cuts) == 32 * sum(count > 1 for _, _, _, count in gaps)
-    m, info = g.solve(np.where(flags, np.nan, tod), tol=1e-25)
+    m, info = g.solve(np.where(flags, 0., tod), tol=1e-25)  # the GLS uses the TOD as given
     assert info["converged"]
 
     lag = (np.arange(ns)[:, None] - np.arange(ns)[None, :]) % nfft
@@ -138,7 +152,7 @@ def test_act_high_degree_zero_dc_diagonal(n):
     pix = np.tile(np.arange(n) % 4, (2, 1))
     pix[1] = -1
     w = np.tile(one_over_f_weights(n, 20., 1., .5, 1., 0.), (2, 1))
-    g = GLS(pix, None, w, flag_method="act", flag_sampling_rate_hz=20., act_ncoeff=n - 1)
+    g = GLS(pix, None, w, polynomials=_polynomials(pix, 20., n - 1))
     assert g._flagprec[0] == 0.
     assert np.isfinite(g._flagprec).all() and np.all(g._flagprec >= 0)
 
@@ -155,10 +169,10 @@ def test_act_full_rank_equals_marginalize(fs, full_gap, rule):
     if full_gap:
         flags[:, 20:41] = True
     labels = np.where(flags, -1 - np.arange(ns), pix)
-    tod = np.where(flags, np.nan, rng.normal(size=pix.shape))
+    tod = np.where(flags, 0., rng.normal(size=pix.shape))
     w = np.tile(one_over_f_weights(ns, fs, 1., 0.5, 1., 0.05), (2, 1))
     kw = dict(min_pol_rcond=0., angle_dtype=np.float64)
-    act = GLS(labels, psi, w, flag_method="act", flag_sampling_rate_hz=fs, act_ncoeff=rule, **kw)
+    act = GLS(labels, psi, w, polynomials=_polynomials(labels, fs, rule), **kw)
     assert act.nflag == flags.sum()
     a, ia = act.solve(tod, tol=1e-24)
     b, ib = GLS(labels, psi, w, **kw).solve(tod, tol=1e-24)
@@ -181,7 +195,7 @@ def test_act_make_maps(pad_s, ncoeff):
     d = DetectorData(tod=np.where(flags, np.nan, tod), flags=flags,
                      pointing=Pointing(pix=pix, psi=psi, nside=nside, coordinates="E"),
                      sampling_rate_hz=fs, noise=OneOverFNoise(net_ukrts=40., fknee_hz=0.5, fmin_hz=0.05))
-    params = GLSParameters(flag_method=ACTCuts(ncoeff=ncoeff), chunk_s=50., split_gap_s=4., pad_s=pad_s,
+    params = GLSParameters(gaps=Gaps(unknowns=Polynomial(ncoeff=ncoeff)), chunk_s=50., split_gap_s=4., pad_s=pad_s,
                            angle_dtype=np.float64, min_pol_rcond=0, tol=1e-24)
     a = make_maps([d], nside, coordinates="E", params=params)
     b = make_maps([dataclasses.replace(d, tod=np.where(flags, 1e30, tod))], nside, coordinates="E",
@@ -192,44 +206,35 @@ def test_act_make_maps(pad_s, ncoeff):
     assert a.hit_map.sum() == (~flags).sum()
     assert np.isnan(d.tod[flags]).all()
     if ncoeff == 1:
-        offset = make_maps([d], nside, coordinates="E", params=dataclasses.replace(params, flag_method="offset"))
+        offset = make_maps([d], nside, coordinates="E", params=dataclasses.replace(params, gaps=Gaps(unknowns="offset")))
         assert np.allclose(a.maps, offset.maps, rtol=0, atol=1e-10)
 
 
-def test_act_sampling_rate_validation():
-    args = (np.array([0, -1, 0]), None, np.ones(2))
-    for fs in (None, 0., -1., np.inf, np.nan):
-        with pytest.raises(ValueError, match="flag_sampling_rate_hz"):
-            GLS(*args, flag_method="act", flag_sampling_rate_hz=fs)
+@pytest.mark.parametrize("rule", [0, -1, 2.5, True, [2]])
+def test_polynomial_ncoeff_validation(rule):
+    with pytest.raises(ValueError, match="Polynomial.ncoeff"):
+        Polynomial(ncoeff=rule)
 
 
-@pytest.mark.parametrize("rule", [0, -1, 2.5, True, [2], lambda n, fs: 0,
-                                  lambda n, fs: np.ones(n.shape), lambda n, fs: [1, 2],
+@pytest.mark.parametrize("rule", [lambda n, fs: 0, lambda n, fs: np.ones(n.shape), lambda n, fs: [1, 2],
                                   lambda n, fs: [[1]], lambda n, fs: np.nan])
-def test_act_ncoeff_validation(rule):
-    with pytest.raises(ValueError, match="act_ncoeff"):
-        GLS(np.array([0, -1, 0]), None, np.ones(2), flag_method="act", flag_sampling_rate_hz=20., act_ncoeff=rule)
+def test_polynomial_ncoeff_callable_validation(rule):
+    with pytest.raises(ValueError, match="Polynomial.ncoeff"):
+        _act_ncoeff(np.array([3]), 20., rule)
 
 
-def test_flag_method_objects():
-    """Each treatment validates its own options; "act" is ACTCuts()."""
-    for method in ("sanepic", "drop", "ACT", None, 1):
-        with pytest.raises(ValueError, match="flag_method"):
-            make_maps([], 1, params=GLSParameters(flag_method=method))
-    for kw in ({"mode": "x"}, {"seed": -1}, {"seed": True}, {"seed": np.True_}, {"seed": 1.5},
-               {"tol": 1e-20}, {"maxiter": 50}, {"preconditioner": None},  # CG options of local_white
-               {"mode": "constrained", "tol": 0.}, {"mode": "constrained", "maxiter": 0}):
-        with pytest.raises(ValueError, match="GapFill|gap fill"):
-            GapFill(**kw)
-    with pytest.warns(UserWarning, match="seed has no effect"):
-        GapFill(mode="conditional_mean", seed=3)
-    with pytest.raises(ValueError, match="act_ncoeff"):
-        ACTCuts(ncoeff=0)
-    assert GapFill(mode="constrained", seed=3) == GapFill(mode="constrained", seed=3)
-    for kw in ({"act_ncoeff": 2}, {"flag_sampling_rate_hz": 20.}):
-        for method in ("marginalize", "fill"):
-            with pytest.raises(ValueError, match="flag_method='act'"):
-                GLS(np.array([0, -1, 0]), None, np.ones(2), flag_method=method, **kw)
+def test_gls_polynomials_validation():
+    """The runs of GLS.polynomials: one entry per chunk, ordered, disjoint,
+    within the chunk, 1 <= ncoeff <= length, on samples with negative pix."""
+    pix = np.array([[0, -1, -1, 0, -1, 0]])
+    GLS(pix, None, np.ones((1, 4)), polynomials=[[(1, 3, 2), (4, 5, 1)]])
+    for runs in ([(1, 3, 3)], [(1, 3, 0)], [(1, 4, 1)], [(2, 3, 1), (1, 3, 1)], [(5, 7, 1)]):
+        with pytest.raises(ValueError, match="GLS.polynomials"):
+            GLS(pix, None, np.ones((1, 4)), polynomials=[runs])
+    with pytest.raises(ValueError, match="one entry per chunk"):
+        GLS(pix, None, np.ones((1, 4)), polynomials=[None, None])
+    with pytest.raises(ValueError, match="GLS.polynomials"):
+        GLS(np.array([[0, 1, 0]]), None, np.ones((1, 2)), polynomials=[[(0, 1, 1)]])
 
 
 @pytest.mark.parametrize("ns", [20, 64])
@@ -239,11 +244,11 @@ def test_act_fully_flagged_chunk_null_constant(ns):
     pix = rng.integers(4, size=(2, ns))
     pix[1] = -1
     w = np.tile(one_over_f_weights(ns, 20., 1., 0.5, 1., 0.), (2, 1))
-    g = GLS(pix, None, w, flag_method="act", flag_sampling_rate_hz=20.)
+    g = GLS(pix, None, w, polynomials=_polynomials(pix, 20.))
     assert g._flagprec[0] == 0.0
     assert np.isfinite(g._flagprec).all() and np.all(g._flagprec >= 0)
     tod = rng.normal(size=pix.shape)
-    tod[1] = np.nan
+    tod[1] = 0.  # fully flagged: any finite value
     m, info = g.solve(tod, tol=1e-24)
     ref, ir = GLS(pix[0], None, w[0]).solve(tod[0], tol=1e-24)
     assert info["converged"] and ir["converged"]

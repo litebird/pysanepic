@@ -8,18 +8,15 @@ so new options need no change on the litebird_sim side.
 | Field | Default | Meaning |
 |---|---|---|
 | `chunk_s` | 3600 | $N^{-1}$ is applied on chunks of this duration [s]; longer chunks capture lower frequencies |
-| `pad_s` | 0 | Padding added on both sides of each chunk [s], so that the FFT wrap-around falls outside the data (SANEPIC's "inpaint"); each margin is fitted by an offset not included in the maps |
-| `pad_fill` | `"zeros"` | `"zeros"` (no bias), `"extrapolate"` (SANEPIC's linear extrapolation tapered to the chunk mean) or `"inpaint"` (the margins are the mean of the noise conditional on the chunk, $-[N^{-1}]_{xx}^{-1}[N^{-1}]_{xy}\,y$) |
-| `pad_iterations` | 0 | With `pad_fill="inpaint"` (or `flag_method="inpaint"`), the global iterations after the first solve: each one inpaints the margins (and the runs of flagged samples) from the TOD minus the sky of the previous maps, $-[N^{-1}]_{xx}^{-1}[N^{-1}]_{xy}\,(y - P m')$, fixes their offsets to 0 and starts the PCG from the previous solution. Removes the bias of `"inpaint"`, keeps its lower noise; two usually suffice without flags. See [padding](#padding) |
-| `pad_reduce` | 0 | With `pad_iterations`, 0 (every solve to `tol`) or a factor > 1 (the C++ `-Y`): each global iteration after the first stops as soon as its residual is this factor below its start, and the last one is the first whose residual after one PCG iteration is ≤ `tol`; `pad_iterations` is then a maximum. All the residuals are divided by $\lvert b\rvert^2$ of the first solve, as SANEPIC's `var00` |
+| `pad_s` | 0 | Padding added on both sides of each chunk [s], so that the FFT wrap-around falls outside the data; each margin is fitted by an offset not included in the maps, its TOD is `gaps.margin_fill`. See [padding](#padding) |
 | `pol` | `True` | Solve for I, Q, U, or I only |
 | `min_pol_rcond` | 1e-2 | Q/U are solved only in pixels whose polarization-angle coverage has a reciprocal condition number ≥ this (and ≥ 4 hits); elsewhere only I. 0 disables the check, as in SANEPIC |
 | `preconditioner` | `"block"` | `"block"`: exact 3×3 I/Q/U block of $P^T N^{-1} P$ per pixel; `"jacobi"`: original SANEPIC |
 | `tol`, `maxiter` | 1e-12, 2000 | The PCG stops when $\lvert r\rvert^2/\lvert b\rvert^2 <$ `tol` or after `maxiter` iterations |
 | `angle_dtype` | `np.float32` | Storage of 2a: float32 (angle error ~1e-7 rad) or `np.float64` (exact, 4 more bytes per sample) |
-| `flag_method` | `"marginalize"` | Flagged samples in runs shorter than `split_gap_s`: `"marginalize"` (one unknown per sample, exact), `"offset"` (one offset per run), `"inpaint"` (one intensity offset per run, the run inpainted like the margins; with `pad_iterations`, from the TOD minus the previous maps, without unknowns), `ACTCuts(...)` (polynomial coefficients per run; `"act"` is `ACTCuts()`), or `GapFill(...)` (fixed gap filling, no extra unknowns; approximate). Each treatment's options are in its class, see [flagged samples](#flagged-samples) |
+| `gaps` | `Gaps()` | What is done with the missing samples of a chunk: the unknowns and the TOD of the runs of flagged samples shorter than `split_gap_s`, the TOD of the padding margins, and the refills from the previous maps. A {class}`~pysanepic.Gaps`; the default, one unknown per flagged sample and zeros, is the exact GLS. See [flagged samples and margins](#flagged-samples-and-margins) |
 | `split_gap_s` | 300 | Runs of flagged samples at least this long [s] split the chunk and are dropped; `inf`: never, 0: every run. Disabled for DetectorGroup |
-| `flag_preconditioner` | `"sine"` | Preconditioner of the unknowns of the flagged samples (`"marginalize"`, and the samples out of the gain mask): `"sine"`, each run of more than 32 flagged samples whose unknowns are consecutive and its own gets the inverse of its block of $N^{-1}$ approximated with the DST-I (fewer PCG iterations on long runs of 1/f noise), the other unknowns the diagonal; `"diagonal"`, the diagonal of $P^T N^{-1} P$ for all. Same solutions, except for the unconstrained I offset when $N^{-1}$ is singular (`weights[0] = 0`) |
+| `flag_preconditioner` | `"sine"` | Preconditioner of the unknowns of the flagged samples (`Gaps(unknowns="sample")`, and the samples out of the gain mask): `"sine"`, each run of more than 32 flagged samples whose unknowns are consecutive and its own gets the inverse of its block of $N^{-1}$ approximated with the DST-I (fewer PCG iterations on long runs of 1/f noise), the other unknowns the diagonal; `"diagonal"`, the diagonal of $P^T N^{-1} P$ for all. Same solutions, except for the unconstrained I offset when $N^{-1}$ is singular (`weights[0] = 0`) |
 | `fft_dtype` | `np.float64` | Precision of the FFTs of $N^{-1}$ on the PCG search directions; `np.float32` is faster, see [FFT precision](#fft-precision) |
 | `template_dtype` | `np.float32` | Storage of the TODs of the templates fitted with the maps (gains of the calibration, `make_maps(templates=...)`): float32 (4 bytes per sample and template, relative rounding ~6e-8) or `np.float64` (exact, 8 bytes). See [Angle precision](#angle-precision) |
 | `full_maps` | `"rank"` | With MPI, where the full maps (the sums of P^T, at setup the coverage and the preconditioner blocks, the output maps) are: `"rank"`, a copy per rank (fastest: each worker thread adds P^T to a private one); `"node"`, one copy shared by the ranks of a node (MPI-3 shared memory: less memory with many ranks per node at large nside, slower, and the output maps are read-only). Prefer a few ranks per node with threads and `"rank"`; choose `"node"` when many single-threaded ranks per node are imposed and their copies would take a large part of its memory (~5 GB per rank at nside 2048 with I/Q/U). See [Full maps per process or per node](performance.md#full-maps-per-process-or-per-node). The map read by P is shared by the ranks of a node in every mode. `make_maps(verbose=True)` prints the choice |
@@ -51,17 +48,18 @@ the wrap-around falls in the padding.
   without padding.
 - With a steep 1/f noise (e.g. $f_\text{knee}$ = 100 mHz, α = 2) the data
   drift, and padding of about one hour removes most of the edge effects;
-  `pad_fill="extrapolate"` and `"inpaint"` reduce the large-scale noise
-  most, but leave a bias: their margins carry a part of the sky signal (the
-  inpainting treats it as noise) that the margin offsets do not describe.
-  `"zeros"` is unbiased in all cases and is the default.
-- `pad_fill="inpaint"` with `pad_iterations=2` removes that bias and keeps
-  the lower noise. On one year of one LiteBIRD-like detector (4 Hz, nside
+  `Gaps(margin_fill="extrapolate")` and `"conditional_mean"` reduce the
+  large-scale noise most, but leave a bias: their margins carry a part of the
+  sky signal (the conditional mean treats it as noise) that the margin
+  offsets do not describe. `"zero"` is unbiased in all cases and is the
+  default.
+- `Gaps(margin_fill="conditional_mean", refill_iterations=2)` removes that
+  bias and keeps the lower noise. On one year of one LiteBIRD-like detector (4 Hz, nside
   256, $f_\text{knee}$ = 100 mHz, α = 2, one-day chunks, 4 h margins), the
   noise BB spectrum at ℓ = 2 is ~60 times below that of unpadded chunks, as
-  with the first inpainting, and the error of noiseless maps falls to that of
-  unpadded chunks (from ~5e-2 µK rms with one solve); the two iterations take
-  ~160 PCG iterations, against ~420 for the first solve. The iterations are
+  with the first fill, and the error of noiseless maps falls to that of
+  unpadded chunks (from ~5e-2 µK rms with one solve); the two refills take
+  ~160 PCG iterations, against ~420 for the first solve. The refills are
   linear in the TOD: the maps of signal + noise are the sum of those of each.
 
 See the [padding notebook](notebooks/padding) for the numbers.
@@ -165,105 +163,129 @@ template (dipole, ~3 mK) the rounding is ~2e-10 K per sample, uncorrelated,
 orders of magnitude below the noise. `template_dtype=np.float64` keeps them
 exact at the cost of 4 more bytes per sample and template.
 
-## Flagged samples
+## Flagged samples and margins
 
 `DetectorData.flags` marks samples that must not enter the maps (glitches,
 gaps, manoeuvres, ...). Their original TOD is never used, so it may be NaN,
 and they are not hits. They cannot simply be removed, because $N^{-1}$ is
-applied with FFTs on contiguous chunks:
+applied with FFTs on contiguous chunks. Runs at least `split_gap_s` long
+split the chunk and are dropped (DetectorGroup chunks are never split: the
+detectors keep the same time grid); the shorter runs, and the padding
+margins of `pad_s`, are the **missing samples** of a chunk.
+`GLSParameters.gaps`, a {class}`~pysanepic.Gaps`, says what is done with
+them, with three independent choices:
 
-| | unknowns | result | memory | PCG |
-|---|---|---|---|---|
-| `flag_method="marginalize"` | one per flagged sample | exact GLS without them | ~70 bytes per flagged sample | slowed down by long gaps |
-| `flag_method="offset"` | one per run of flagged samples, set to 0 | unbiased in the linear problem, generally not exact | ~70 bytes per run | long runs cost fewer unknowns |
-| `flag_method="inpaint"` | one intensity offset per run, the run inpainted with the conditional mean of the noise; none with `pad_iterations` after the first solve | biased by the signal inpainted as noise; the global iterations converge to the exact GLS | ~70 bytes per run | as `"offset"`; each global iteration then needs few PCG iterations |
-| `flag_method=ACTCuts(...)` | Legendre coefficients per run, samples set to 0 | unbiased in the linear problem, generally not exact | ~70 bytes per coefficient + 32 bytes per nonconstant run | fewer unknowns than per sample for extended gaps |
-| `flag_method=GapFill(...)` | none; fill selected by `GapFill.mode`, fixed during the map solve | approximate; a conditional fill is exact only for the supplied residual/model | 8 bytes per flag + mask views, no extra map PCG state (without padding); conditional fill has temporary solver buffers | no extra map unknowns; conditional fill has an inner CG |
-| splitting (`split_gap_s`) | none: the run is dropped and the chunk split | noise correlations across the gap neglected | less | not slowed down |
+- `unknowns`: what the GLS fits on the flagged samples;
+- `fill`: what their TOD holds;
+- `margin_fill`: what the TOD of the margins holds (each margin always has
+  one offset, not in the maps, in the first solve).
 
-Runs at least `split_gap_s` long are split, the shorter ones are handled by
-`flag_method`. DetectorGroup chunks are never split at gaps: the detectors
-must retain the same time grid. The benchmark below compares only the
-marginalize, offset and splitting methods, not ACT cuts or gap filling.
-Inside a long gap the unknowns of `"marginalize"` are strongly
-correlated by the 1/f noise and converge slowly: on two days of 4 detectors
+and `refill_iterations` / `refill_tol` to fill them again from the previous
+maps. The samples left out of the calibration masks are valid data, not
+missing: they always have one unknown each, whatever `gaps`.
+
+```python
+from pysanepic import Gaps, GLSParameters, Polynomial
+
+GLSParameters()                                          # exact GLS: one unknown per flagged sample, zeros
+GLSParameters(gaps=Gaps(unknowns="offset"))              # one offset per run
+GLSParameters(gaps=Gaps(unknowns=Polynomial(ncoeff=3)))  # a quadratic per run
+GLSParameters(gaps=Gaps(unknowns=None, fill="linear"))   # SANEPIC's fill, no unknowns
+# C++ SANEPIC -q 2 -G -y 3 -Y 30: runs and margins filled with the conditional
+# mean of the noise, then three refills from the previous maps
+GLSParameters(pad_s=4 * 3600, gaps=Gaps(unknowns="offset", fill="conditional_mean",
+                                        margin_fill="conditional_mean",
+                                        refill_iterations=3, refill_tol=1 / 30))
+```
+
+| `unknowns` | allowed `fill` | unknowns | result | memory | PCG |
+|---|---|---|---|---|---|
+| `"sample"` (default) | `"zero"` | one per flagged sample | exact GLS without them | ~70 bytes per flagged sample | slowed down by long runs |
+| `"offset"` | `"zero"`, `"conditional_mean"` | one intensity offset per run | unbiased with `"zero"`, generally not exact; with `"conditional_mean"`, biased by the signal filled as noise, unless refilled | ~70 bytes per run | long runs cost fewer unknowns |
+| `Polynomial(ncoeff)` | `"zero"` | the coefficients of a polynomial per run | unbiased, generally not exact | ~70 bytes per coefficient + 32 bytes per nonconstant run | fewer unknowns than per sample for long runs |
+| `None` | `"linear"`, `"conditional_mean"`, `"conditional_draw"` | none: the filled TOD is used as data | approximate; a conditional fill is exact only for the supplied sky estimate | no PCG state | no extra unknowns; a conditional fill has an inner CG |
+| splitting (`split_gap_s`) | | none: the run is dropped and the chunk split | noise correlations across the gap neglected | less | not slowed down |
+
+Inside a long run the unknowns of `"sample"` are strongly correlated by the
+1/f noise and converge slowly: on two days of 4 detectors
 ($f_\text{knee}$ = 50 mHz) a one-hour gap took the PCG from 25 to 71
 iterations, and splitting it (the default, 300 s) brought it back to 25. In
-the same test all the methods gave the same map errors (see the
-[flags notebook](notebooks/flags)). Splitting every run (`split_gap_s=0`) makes
-many short chunks of any length; their FFTs run on fast lengths (see
-[noise model](algorithm.md#noise-model)), so this costs no extra time either.
+the same test `"sample"`, `"offset"` and splitting gave the same map errors
+(see the [flags notebook](notebooks/flags)). Splitting every run
+(`split_gap_s=0`) makes many short chunks of any length; their FFTs run on
+fast lengths (see [noise model](algorithm.md#noise-model)), so this costs no
+extra time either. For isolated flags `"offset"` and `Polynomial` are
+identical to `"sample"`, including its memory cost.
 
-### Gap filling
+Gap filling means assigning numbers to missing samples so that regular FFTs
+can be used; it does not necessarily mean adding random noise. With one
+unknown per sample any fill would give the same map, since its change is
+absorbed by the unknowns; with a restricted basis (`"offset"`,
+`Polynomial`) only changes in that basis are, so their fill is zero (or,
+for `"offset"`, the conditional mean, the C++ `-G`).
 
-`flag_method=GapFill(mode=..., seed=0, tol=1e-12, maxiter=1000,
-preconditioner="sine")` implements the approximate normal matrix of
-[Patanchon et al. (2008), Sect. 3.6](https://arxiv.org/abs/0711.3462).
-The flagged rows of the pointing and fitted templates are zero, with no
-dummy-pixel parameters or Schur-complement correction. With the default
-`mode="local_white"` (SANEPIC's own fill), each gap is filled with a line fitted to valid
-samples within 20 samples
-on each side, plus independent Gaussian white noise whose rms is estimated
-from the fit residual (two fitted parameters). At a chunk edge only the
-available side is used; with one neighbor the fill is constant, with none
-it is zero. Flagged input values never enter the fit. The synthetic values
-affect the RHS through noise correlations, although they are not hits.
-This is not a constrained noise realization and can bias the sky, especially
-on large scales or for long/dense gaps; validate signal transfer and noise
-spectra before using it for science. The default remains `"marginalize"`.
-`split_gap_s` applies before filling. See
-[random seeds and MPI](#random-seeds-and-mpi) for reproducibility.
-Without padding only synthetic gap values and views of the original TOD
-and flags are kept; the filled TOD is materialized one chunk per worker.
-With padding the filled, padded chunks are stored as for the other methods.
+### Linear fill
 
-`"offset"` differs from this approximation: it still fits the auxiliary
-parameters, but shares one within a run. For isolated flags it is identical
-to `"marginalize"`, including its memory cost.
+`Gaps(unknowns=None, fill="linear")` implements the approximate normal
+matrix of [Patanchon et al. (2008), Sect. 3.6](https://arxiv.org/abs/0711.3462):
+the flagged rows of the pointing and of the fitted templates are zero, with
+no unknowns and no Schur-complement correction. Each run is filled with a
+line fitted to the valid samples within 20 samples on each side, plus
+independent Gaussian white noise whose rms is estimated from the fit
+residual (two fitted parameters). At a chunk edge only the available side
+is used; with one neighbour the fill is constant, with none it is zero.
+The synthetic values affect the right-hand side through the noise
+correlations, although they are not hits. This is not a constrained noise
+realization and can bias the sky, especially on large scales or for long or
+dense gaps; validate the signal transfer and the noise spectra before using
+it for science. Without padding only the synthetic values and views of the
+original TOD and flags are kept; the filled TOD is materialized one chunk
+per worker. With padding the filled, padded chunks are stored as for the
+other choices.
 
-### ACT cut model
+### Polynomials
 
-`flag_method=ACTCuts(ncoeff=None)` implements the compressed cut model of
-[Naess et al. (2025), Sect. 3.3.3](https://arxiv.org/abs/2503.14451), with
+`Gaps(unknowns=Polynomial(ncoeff=None))` implements the compressed cut model
+of [Naess et al. (2025), Sect. 3.3.3](https://arxiv.org/abs/2503.14451), with
 the sky and fitted templates zero on the flags and a Legendre series fitted
-in each contiguous run. A run of length up to 1 / 3 / 6 / 20 samples has
+in each run. With `ncoeff=None` a run of up to 1 / 3 / 6 / 20 samples has
 1 / 2 / 3 / 4 coefficients; beyond that the count is the nearest integer to
 $5 + T/4$, with $T$ the duration in seconds (sample count / sampling rate).
 Ties round upward, and the count is capped at the number of samples. These
-are the ACT thresholds, retained literally at LiteBIRD sampling rates, not
-an optimization for LiteBIRD. `split_gap_s` still applies first.
-
-`ACTCuts.ncoeff` overrides this rule (`act_ncoeff` in low-level `GLS`):
+are the ACT thresholds, kept literally at LiteBIRD sampling rates, not an
+optimization for LiteBIRD.
 
 ```python
 import numpy as np
-from pysanepic import ACTCuts, GLSParameters
+from pysanepic import Gaps, GLSParameters, Polynomial
 
-# Published ACT rule (default): "act" is the same.
-params = GLSParameters(flag_method=ACTCuts())
+# Published ACT rule (default).
+params = GLSParameters(gaps=Gaps(unknowns=Polynomial()))
 
-# Fixed coefficient count per gap: 1 = offset, 2 = linear, 3 = quadratic.
-params = GLSParameters(flag_method=ACTCuts(ncoeff=3))
+# Fixed coefficient count per run: 1 = offset, 2 = linear, 3 = quadratic.
+params = GLSParameters(gaps=Gaps(unknowns=Polynomial(ncoeff=3)))
 
 # One constant plus one coefficient per two seconds, at most eight.
 def cut_counts(lengths_samples, fs_hz):
     return np.minimum(8, 1 + np.ceil(lengths_samples / fs_hz / 2).astype(int))
 
-params = GLSParameters(flag_method=ACTCuts(ncoeff=cut_counts))
+params = GLSParameters(gaps=Gaps(unknowns=Polynomial(ncoeff=cut_counts)))
 ```
 
 This is a **coefficient count**, not a polynomial degree: degree = count - 1.
-The count is always capped at the number of samples in each gap, including
-for custom rules. A callable receives all gap lengths of one chunk as a 1D
+The count is always capped at the number of samples of each run, also for
+custom rules. A callable receives all the run lengths of one chunk as a 1D
 integer array and that chunk's sampling rate in Hz; it must return a positive
 integer scalar or a positive integer array of the same shape. It should be
 pure and deterministic, since calibration reuses the GLS setup with the same
-cuts. Invalid counts or shapes raise ValueError. `ncoeff=1` is equivalent
-to `"offset"`; a rule returning `lengths_samples` gives exact marginalization.
+runs. Invalid counts or shapes raise ValueError. `ncoeff=1` is equivalent
+to `"offset"`; a rule returning `lengths_samples` gives `"sample"`.
 Custom rules tune the approximation and should be validated against it.
+The low-level {class}`~pysanepic.GLS` takes the runs explicitly, as
+`polynomials` (one `(start, stop, ncoeff)` array per chunk).
 
 The basis is evaluated by recurrence without storing a design matrix.
-For high orders (`ncoeff > 4` and `ncoeff**2 > 4 * gap_length_samples`),
+For high orders (`ncoeff > 4` and `ncoeff**2 > 4 * run_length`),
 sampled Legendre columns are replaced by discrete orthonormal Gram
 polynomials, spanning **the same polynomial space of the same dimension**.
 Low degrees use the degree recurrence; high degrees use the symmetric Hahn
@@ -273,106 +295,85 @@ change of coordinates, not a switch to full sample marginalization.
 See the [Hahn difference equations](https://dlmf.nist.gov/18.22.ii).
 Coefficients belong to their chunk and MPI process. Their
 preconditioner is the exact own-noise diagonal of $C^T N^{-1} C$ (as for the
-other local unknowns); long cuts use FFT autocorrelations in setup. If the
+other local unknowns); long runs use FFT autocorrelations in setup. If the
 number of coefficients equals the sample count, an identity basis avoids
 an ill-conditioned polynomial representation and gives exact marginalization.
-For isolated flags this mode is identical to `"marginalize"`; `"offset"`
-is the constant-only version. Otherwise the restricted cut space changes
-the noise weighting and need not give minimum-variance maps.
+Otherwise the restricted space changes the noise weighting and need not give
+minimum-variance maps.
 
 This reproduces the cut parametrization, not ACT's full preprocessing:
 their Sect. 3.1 also predicts glitch values using other detectors before
-noise estimation and filtering. Here the flagged input TOD is always ignored
-and replaced by zero, with no random fill and no seed.
+noise estimation and filtering.
 
-### Fills and noise realizations
+### Conditional fills
 
-Gap filling means assigning numbers to missing time samples so that regular
-FFTs can be used; it does not necessarily mean adding random noise.
-`"marginalize"`, `"offset"` and `ACTCuts` use zeros as a reference and fit free
-parameters there. With one free value per sample any fixed fill would give
-the same map, since its change can be absorbed by the nuisance parameters.
-With a restricted polynomial basis only changes in that basis are absorbed;
-adding arbitrary white noise would generally change the map.
-
-With the default `mode="local_white"`, `GapFill` generates random
-white noise on top of a locally fitted line. That is not a constrained
-realization of the full correlated noise. `mode="constrained"` instead
-draws the Gaussian conditional distribution for the supplied sky/noise model:
+`fill="conditional_mean"` or `"conditional_draw"` (and
+`margin_fill="conditional_mean"`) fill the missing samples with the mean, or
+a random draw, of the Gaussian noise conditional on the valid samples of the
+chunk:
 
 $$n_f\mid n_u \sim \mathcal N\!\left(
 N_{fu}N_{uu}^{-1}n_u,\quad
 N_{ff}-N_{fu}N_{uu}^{-1}N_{uf}\right),$$
 
-where $u$ are valid samples and $f$ the gaps, using the noise residual after
-subtracting the supplied sky and current known templates. Use:
+where $u$ are the valid samples and $f$ the missing ones (flagged samples
+and margins, in one CG per chunk), and $n_u$ is the TOD minus a sky
+estimate: `make_maps(sky_model=...)`, or the maps of the previous solve in
+the refills. With `unknowns=None` a conditional fill needs one of the two:
 
 ```python
-from pysanepic import GapFill, GLSParameters, make_maps
+from pysanepic import Gaps, GLSParameters, make_maps
 
 # data, nside and initial.maps are already available; the model is in the
 # output map coordinates ("G" here) and at the output nside, or supplied as alm.
-fill = GapFill(
-    mode="constrained",       # or "conditional_mean", without random noise
+gaps = Gaps(
+    unknowns=None,
+    fill="conditional_draw",      # or "conditional_mean", without random noise
     seed=42,
-    tol=1e-12,
-    maxiter=1000,
-    preconditioner="sine",    # None: ordinary CG for comparison
+    fill_tol=1e-12,
+    fill_maxiter=1000,
+    fill_preconditioner="sine",   # None: plain CG for comparison
 )
-result = make_maps(data, nside, params=GLSParameters(flag_method=fill), sky_model=initial.maps)
-print(result.gap_fill_iterations)  # the largest gap CG count, against maxiter
+result = make_maps(data, nside, params=GLSParameters(gaps=gaps), sky_model=initial.maps)
+print(result.fill_iterations)  # the largest fill CG count, against fill_maxiter
 ```
 
-`sky_model` is required to distinguish noise from the sky signal; for
-noise-only input pass an explicit zero sky model. The model is subtracted
-and its binned map restored as usual. The residual filling contains noise,
-not the sky signal in the gap. All gaps of a chunk are conditioned together,
-and a DetectorGroup is conditioned jointly across detectors using the same
-common-mode precision as GLS. Padding is unobserved: it is filled jointly
-with gaps, not used as a constraint; its initial `pad_fill` is immaterial.
-Chunks removed by `split_gap_s` are still removed before filling.
+For noise-only input pass an explicit zero sky model. The model is
+subtracted and its binned map restored as usual. The fill contains noise,
+not the sky signal in the gap, and its bias is linear in the error of the
+sky estimate. A DetectorGroup is filled jointly across detectors, margins
+included, with the common-mode precision of the GLS.
 
 The implementation solves $Q_{ff}x=-Q_{fu}n_u+g_f$, with $Q=N^{-1}$ and
-$\operatorname{Cov}(g)=Q$. Dropping $g_f$ gives `mode="conditional_mean"`.
-Products use FFTs without a dense time-domain covariance. For common modes,
-a low-rank factor generates $g$ without a dense detector covariance per
-frequency. The draw uses the full FFT grid, including an FFT extension,
+$\operatorname{Cov}(g)=Q$; dropping $g_f$ gives the conditional mean.
+Products use FFTs without a dense time-domain covariance: one FFT circle per
+chunk, rotated so that its two margins are one gap (~30 % fewer CG
+iterations). For common modes, a low-rank factor generates $g$ without a
+dense detector covariance per frequency. The draw uses the full FFT grid,
 before restricting to the observed time range, so its covariance matches
-the precision used by the map-maker.
+the precision used by the map-maker. The chunks are filled in threads, one
+each.
 
 Weights must be finite and positive except for an optional zero DC weight.
 With zero DC, a fully missing detector over the complete FFT grid has no
-proper conditional distribution and raises ValueError; use a physically
-defined DC prior to draw such an unconstrained mode. Failure to converge
-raises RuntimeError. The fill is held fixed throughout the map PCG.
-`GapFill.tol` and `GapFill.maxiter` control the gap CG, whereas
-`GLSParameters.tol` and `maxiter` control the map PCG: these are separate
-convergence tests. They and `GapFill.preconditioner` are for the
-conditional modes: values other than the defaults with `mode="local_white"`
-raise ValueError.
-`preconditioner="sine"` (default) uses positive definite blocks
-for individual gaps. Runs longer than 32 samples use an orthonormal DST-I
-and the detector's own inverse noise spectrum interpolated at frequencies
-`j / (2 * (gap_length + 1))` in cycles per sample. Short runs use the
-own-noise diagonal; a long, fully missing complete FFT row uses its exact
-own-noise inverse. It stores no dense time-domain matrices. The blocks
-ignore correlations between gaps and detectors, while the **PCG operator
-keeps the full GLS precision**, including common modes and FFT extension.
-This follows the [sine-transform preconditioning approach](https://arxiv.org/abs/1404.5332);
-effectiveness for arbitrary spectra or common modes is not guaranteed.
-`None` disables it for comparisons. Both modes stop on the true,
-unpreconditioned squared relative residual; preconditioning does not alter
-the conditional distribution. No random numbers are consumed by setup.
-`GapFill.seed` controls the random draw for a fixed MPI partition and input
-order; `"conditional_mean"` consumes no random numbers (a non-zero seed warns).
+proper conditional distribution and raises ValueError. Failure to converge
+raises RuntimeError. `Gaps.fill_tol` and `fill_maxiter` control the fill CG,
+whereas `GLSParameters.tol` and `maxiter` control the map PCG. They and
+`fill_preconditioner` are for the conditional fills: values other than the
+defaults otherwise raise ValueError. `fill_preconditioner="sine"` (default)
+uses positive definite blocks for the individual runs: runs longer than 32
+samples use an orthonormal DST-I and the detector's own inverse noise
+spectrum interpolated at frequencies `j / (2 * (run_length + 1))` in cycles
+per sample; short runs use the own-noise diagonal. The blocks ignore the
+correlations between runs and detectors, while the **CG operator keeps the
+full GLS precision**, including common modes and FFT extension. This
+follows the [sine-transform preconditioning approach](https://arxiv.org/abs/1404.5332).
+Both stop on the true, unpreconditioned squared relative residual.
 
-The conditional draw is correct for the *supplied residual and noise model*.
-A single fill frozen during the approximate gap-filled solve is not exact GLS
-marginalization or a Gibbs map sampler. Updating the model and resampling
-the map jointly would require a separate outer algorithm. `"marginalize"`
-remains the exact reference for maps without a frozen-fill approximation.
+A single draw frozen during the map PCG is not exact GLS marginalization or a
+Gibbs map sampler. `unknowns="sample"` remains the exact reference.
 
-The public {func}`~pysanepic.conditional_gap_fill` also operates directly on
+The public {func}`~pysanepic.conditional_gap_fill` operates directly on
 noise residuals, independently of map-making; it returns `(filled, info)`:
 
 ```python
@@ -388,40 +389,58 @@ filled, info = conditional_gap_fill(
 Residuals may be `(ns,)` or simultaneous `(ndet, ns)` arrays. For the latter,
 pass per-detector weights and optionally a coupling array of shape `(ndet, r)`
 and mode_psd of shape `(r, nfft//2+1)` for the common modes. Weights are
-inverse noise eigenvalues as in GLS, not a one-sided PSD. Good samples are preserved
-and inputs are not modified. `info` contains iterations, convergence, and
-the squared relative residual of the gap solve.
+inverse noise eigenvalues as in GLS, not a one-sided PSD. Good samples are
+preserved and inputs are not modified. `info` contains the iterations, the
+convergence, and the squared relative residual of the gap solve.
+
+### Refills
+
+The conditional mean treats the sky signal in the valid samples as noise,
+and the offsets of the margins and runs absorb only a constant of it: the
+maps are biased. `Gaps(refill_iterations=k)` (with `"conditional_mean"` in
+`fill` or `margin_fill`) then solves k more times: each refill fills the
+same samples from the TOD minus the sky of the previous maps $m'$,
+$-[N^{-1}]_{xx}^{-1}[N^{-1}]_{xy}\,(y - P m')$, so that they hold the noise
+alone, removes their unknowns, and starts the PCG from the previous
+solution. This EM algorithm converges to the GLS without the missing
+samples and keeps the lower large-scale noise of the fill; two refills
+usually suffice for the margins, the runs of flagged samples need more.
+`MapResult.solve_iterations` has the PCG iterations of every solve.
+
+With `refill_tol` (a fraction in (0, 1), the C++ `-Y` is its inverse) each
+refill stops when its residual is that fraction of its start, and the
+refills stop after the first one whose residual after one PCG iteration is
+≤ `tol`. They also stop if they stagnate: after more than 5 refills, when
+that residual is not 2 times below the one of 5 refills earlier
+(`MapResult.converged` is then `False`). `refill_iterations` is then a
+maximum. The residuals of every solve are divided by $\lvert b\rvert^2$ of the first one, as SANEPIC's
+`var00`. The refills read the data `refill_iterations + 1` times and are
+not available with calibration, `sky_model`, templates or sub-pixel terms.
 
 ### Random seeds and MPI
 
-Pass the **same** non-negative `GapFill.seed` (default 0) on every MPI rank.
-Each rank constructs its own stream:
+Pass the **same** non-negative `Gaps.seed` (default 0) on every MPI rank.
+Each chunk has its own stream:
 
 ```python
-rng = np.random.default_rng(np.random.SeedSequence([seed, rank]))
+rng = np.random.default_rng([seed, rank, chunk])
 ```
 
-This gives distinct streams across ranks. A stream is consumed sequentially
-as the local chunks or groups are filled; it is not keyed by detector or
-chunk identity. Consequently:
+with `chunk` its index on the rank. Consequently:
 
-| Change between runs | Random filling |
+| Change between runs | Random fill |
 |---|---|
 | Same inputs, flags, chunking, rank assignment and local order | Repeatable within floating-point precision |
 | Only the thread count changes | Same random numbers; small numerical differences may remain |
 | Rank count, rank assignment, chunking or input order changes | Generally a different realization |
-| `GapFill(mode="conditional_mean")` | No random draws; independent of the seed |
-| `"marginalize"`, `"offset"` or `ACTCuts` | No random filling and no seed |
+| `fill="conditional_mean"` | No random draws, no seed |
+| `"sample"`, `"offset"` or `Polynomial` with `"zero"` | No random fill, no seed |
 
-Only `"local_white"` and `"constrained"` use random draws. The generator
-is reset at each calibration pass, reusing the underlying white draws when
-the chunk/flag layout is unchanged. The filled values can nevertheless
-change because the calibrated residual, fitted baseline or noise scale
-changes. Fills are fixed during each individual map PCG solve.
-
-A DetectorGroup resides on one rank and is sampled jointly, retaining its
-cross-detector correlations. There is currently no detector/chunk-keyed
-seed scheme guaranteeing the same realization under MPI redistribution.
+Only `"linear"` and `"conditional_draw"` use random numbers; a seed other
+than 0 with any other fill raises ValueError. In the calibration passes the
+same streams give the same white draws; the filled values can nevertheless
+change because the calibrated residual and the noise scale change. The
+fills are fixed during each map PCG solve.
 
 ## FFT precision
 

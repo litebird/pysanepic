@@ -1,4 +1,4 @@
-CCC = mpic++ -O2
+CCC = mpic++ -O2 -std=c++17
 
 FITS = -I/opt/homebrew/include -L/opt/homebrew/lib -lcfitsio
 
