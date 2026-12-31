@@ -11,7 +11,7 @@
   |---|---|
   | `flag_method="marginalize"` | `Gaps()` (default) |
   | `flag_method="offset"` | `Gaps(unknowns="offset")` |
-  | `flag_method=ACTCuts(ncoeff)`, `"act"` | `Gaps(unknowns=Polynomial(ncoeff))` |
+  | `flag_method=ACTCuts(ncoeff=n)`, `"act"` | `Gaps(unknowns=Polynomial(ncoeff=n))`, `Polynomial()` |
   | `GapFill(mode="local_white")` | `Gaps(unknowns=None, fill="linear")` |
   | `GapFill(mode="conditional_mean")` | `Gaps(unknowns=None, fill="conditional_mean")` |
   | `GapFill(mode="constrained")` | `Gaps(unknowns=None, fill="conditional_draw")` |
