@@ -119,9 +119,10 @@ def test_refills_are_linear():
     sig = [dataclasses.replace(d, tod=iqu_tod(sky, hp.ang2pix(nside, d.pointing.theta, d.pointing.phi), d.pointing.psi + d.pol_angle_rad)) for d in tot]
     noi = [dataclasses.replace(d, tod=t.tod - s.tod) for d, t, s in zip(tot, tot, sig)]
     params = GLSParameters(chunk_s=chunk / fs, pad_s=50.0, gaps=Gaps(margin_fill="conditional_mean", refill_iterations=2),
-                           tol=1e-26, min_pol_rcond=0.0)
+                           tol=1e-26)  # not min_pol_rcond=0: near-singular pixels amplify the rounding errors
     maps = [make_maps(x, nside, coordinates="E", params=params).maps for x in (tot, sig, noi)]
     seen = np.all(maps[0] != hp.UNSEEN, axis=0)
+    assert seen.sum() > 100
     diff = (maps[0] - maps[1] - maps[2])[:, seen]
     diff -= diff.mean(axis=1, keepdims=True)
     noise = maps[2][:, seen] - maps[2][:, seen].mean(axis=1, keepdims=True)
