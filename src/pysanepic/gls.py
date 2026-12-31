@@ -809,6 +809,12 @@ def _masked_rows(sums, mask, out):
 # fixed number of blocks: the same result with any number of threads.
 _DOT_BLOCKS = 256
 
+# The largest norm(r - (b - A x))^2 / norm(b - A x)^2, r being the residual of
+# the PCG recursion, for which the true residual is recomputed less often: 1e-9
+# or less with float32 FFTs in solves that converge without it, 1e-6 or more in
+# one that needs it every 10 steps (tests/test_qu_only.py, test_flags).
+_DRIFT = 1e-7
+
 
 @numba.njit(parallel=True, cache=True)
 def _block_dots(a, b, nb):
@@ -1537,8 +1543,9 @@ class GLS:
     fft_dtype : np.float64 (default) or np.float32
         Precision of the FFTs applying N^-1 to the search directions; float32
         is ~45% faster on G100 (relative error ~3e-7). The right-hand side and
-        the true residual, recomputed every `recompute_every` iterations and
-        at convergence, always use float64, so the solution is still
+        the true residual, recomputed after `recompute_every` iterations,
+        then at intervals that double as long as it differs little from the
+        residual of the PCG recursion, and at convergence, always use float64, so the solution is still
         controlled in double precision.
     common_modes : list of (chunks, coupling, mode_psd), or None
         Noise correlated between the chunks `chunks` (indices of chunks with
@@ -1860,11 +1867,16 @@ class GLS:
         return node, f"{'node' if node else 'rank'} ({full_maps}{'' if several else ', one rank per node'})"
 
     @abort_on_error
-    def set_templates(self, templates=None, shared_templates=None, prior=None, shared_prior=None):
+    def set_templates(self, templates=None, shared_templates=None, prior=None, shared_prior=None, reuse_diagonal=False):
         """Set (or replace) `templates`, `shared_templates` and their priors
         (see the class), keeping the rest of the setup: pixels,
         preconditioner, coarse level. Collective with MPI. The constraints
-        `shared_groups` are kept."""
+        `shared_groups` are kept. reuse_diagonal: keep also the preconditioner
+        of the amplitudes, the inverse diagonal of T^T N^-1 T of the previous
+        templates, for templates that change little (the calibration
+        iterations): it affects the PCG iterations only, not the solution. It is
+        computed again if the number of amplitudes has changed or some had
+        no preconditioner (templates that were 0)."""
         # local amplitudes after the unknowns of flagged samples, then (on rank 0
         # only) the shared ones
         prior, shared_prior = self._check_prior(prior, "prior"), self._check_prior(shared_prior, "shared_prior")
@@ -1891,6 +1903,11 @@ class GLS:
                                     if not everywhere and np.any(v[bad] != 0) else v, lab)
                                    for (v, lab), everywhere in zip(tmpl, kp)]
         self.timings.mark("templates: Q/U mask")
+        if reuse_diagonal:
+            amps = self._locprec[self.nflag :]
+            changed = int(amps.size != self.namp + self._nsh_loc or not np.all(amps > 0))
+            if (changed if comm is None else comm.allreduce(changed)) == 0:  # on every rank
+                return
         diag = self._template_diag(self._shared, self.nshared)
         self.timings.mark("templates: shared diagonal")
         diag = (diag if comm is None else comm.allreduce(diag)) + self._shprior[0]
@@ -2432,12 +2449,13 @@ class GLS:
 
     def _apply(self, v=None, tod=None, exact=False, prior=True, out=None):
         """P^T N^-1 P v (+ the precisions of the priors times v, unless not
-        `prior`) or P^T N^-1 tod (without the priors), one chunk at a time. v and the result
+        `prior`), P^T N^-1 tod or, with both, P^T N^-1 (tod - P v) (without the
+        priors), one chunk at a time. v and the result
         are flat PCG vectors: this rank's pixels (ncomp, nloc) raveled, then the
         unknowns of its flagged samples. FFTs in float32 only for P^T N^-1 P v
         with fft_dtype=np.float32 and not `exact`. The result is `out` if given
         (a PCG vector, not v)."""
-        single = self._single and v is not None and not exact
+        single = self._single and tod is None and not exact
         a = self._nsky + self.nflag + self.namp
         out = np.empty(a + self._nsh_loc) if out is None else out
         self._locbuf = out[self._nsky : a]  # the unknowns of this rank, summed in place
@@ -2488,7 +2506,7 @@ class GLS:
             buf.finish()
             sh = self._shbuf if self.comm is None or not self.nshared else self.comm.allreduce(self._shbuf)
             sums = buf.local()
-        if v is not None and prior:  # precision * v
+        if tod is None and prior:  # precision * v
             self._locbuf[self.nflag :] += self._prior[0] * loc[self.nflag : self.nflag + self.namp]
             sh = sh + self._shprior[0] * self._shv
         with numba_threads(self.nthreads):
@@ -2616,15 +2634,16 @@ class GLS:
                 self._tm[f"of which workers (thread-s): {name}"] = self._tm.get(f"of which workers (thread-s): {name}", 0.0) + dt
 
     def _chunk_tod(self, k, v, tod, loc, c2, s2, pol, slot=None):
-        """P v, or the chunk TOD (every sample used); with a chunk worker's
-        `slot`, in its buffer and single-threaded."""
+        """P v, the chunk TOD (every sample used) or, with both, the TOD - P v;
+        with a chunk worker's `slot`, in its buffer and single-threaded."""
         ip = self.ip[k]
-        if v is None:
-            t = np.asarray(tod[k], dtype=float)
-            if not np.isfinite(t).all():
+        if tod is not None:
+            d = np.asarray(tod[k], dtype=float)
+            if not np.isfinite(d).all():
                 raise ValueError(f"the TOD of chunk {k} is not finite: every sample is used (set flagged samples, "
                                  "e.g. to 0)")
-            return t
+            if v is None:
+                return d
         t = np.empty(ip.size) if slot is None else slot["t"][: ip.size]
         (_project if slot is None else _project_1)(ip, self._full, c2, s2, pol, *self._grad_arrays(k), loc, t)
         if self._cuts[k].size:
@@ -2639,6 +2658,8 @@ class GLS:
             t0 = time.perf_counter()
             _template_add(t, values, labels, self._shv, serial)
             _tick(times, "T a", "shared", values, labels, t0)
+        if tod is not None:
+            np.subtract(d, t, out=t)
         return t
 
     def _apply_group(self, chunks, U, M, v, tod, loc, buf):
@@ -2789,7 +2810,7 @@ class GLS:
         start ("converged" stays norm(r)^2 / norm(b)^2 <= tol). bb: the
         norm(b)^2 the residuals are divided by, instead of that of this b
         (the refills of make_maps use that of their first solve); info["bb"]
-        is the one used.
+        is the one used. With bb, a start (x0, flags0) costs no product.
         x0: optional starting map (ncomp, nobs), or of another number of pixels (the first
         ones in common are used, the others start at 0). Returns (map (ncomp, nobs) on
         every rank, info dict) with "iterations", "converged", "residuals"
@@ -2821,30 +2842,38 @@ class GLS:
             print("template entries of rank 0 (entries, samples): "
                   + ("; ".join(f"{k}: {e}, {n}" for k, (e, n) in entries.items()) or "none")
                   + f"; {len(self.ip)} chunks, {sum(ip.size for ip in self.ip)} samples", flush=True)
-        b = self._apply(tod=_chunks(tod))
         # the deviations from the means of the priors, x = xp + x': A x' = b + precision * mean - A xp
         a0 = self._nsky + self.nflag
         shared_mean = self._project_shared(self._shprior[1].copy()) if self._nsh_loc else np.empty(0)
         mean = np.concatenate([self._prior[1], shared_mean])
-        shifted = int(np.any(mean))
-        if (shifted if self.comm is None else self.comm.allreduce(shifted)) > 0:
-            xp = np.zeros_like(b)
-            xp[a0:] = mean
-            b -= self._apply(xp, exact=True, prior=False)  # the TOD minus the templates at the means
-            if self._nsh_loc:  # the part of the means out of the constraints
-                b[a0 + self.namp :] += self._project_shared(self._shprior[0] * (self._shprior[1] - shared_mean))
-            del xp  # only the amplitude means are needed during the PCG
-        x = np.zeros_like(b)
+        x = np.zeros(a0 + mean.size)
         if x0 is not None:
             start = x0[:, self.lo : self.hi]  # fewer pixels than nobs: the others start at 0
             n = start.shape[1]
             x[: self._nsky].reshape(self.ncomp, self.nloc)[:, :n] = start * self.mask[:, :n]
-        warm = flags0 is not None and self.nflag > 0  # local: _pcg makes start collective
-        if warm:
-            x[self._nsky : self._nsky + self.nflag] = flags0
-        x, it, history, bb = self._pcg(b, x, x0 is not None or warm, tol, maxiter, recompute_every, verbose, rtol, bb)
+        if flags0 is not None:
+            x[self._nsky : a0] = flags0
+        where = np.array([np.any(mean), x0 is not None or (flags0 is not None and self.nflag > 0)], dtype=int)
+        shifted, warm = (where if self.comm is None else self.comm.allreduce(where)) > 0  # on any rank: collective
+        # With bb given, a warm start does not need b: the PCG solves for the correction e = x' - x,
+        # A e = b - A x, from 0. Its right-hand side, as that of the deviations, is one product
+        # P^T N^-1 (d - P v), v being x and the means (the amplitudes of x are 0: no term of the priors)
+        correction = bool(warm and bb is not None)
+        v = None
+        if correction or shifted:
+            v = x.copy() if correction else np.zeros_like(x)
+            v[a0:] = mean
+        b = self._apply(v, tod=_chunks(tod), prior=False)
+        del v
+        if shifted and self._nsh_loc:  # the part of the means out of the constraints
+            b[a0 + self.namp :] += self._project_shared(self._shprior[0] * (self._shprior[1] - shared_mean))
+        if correction:
+            e, it, history, bb = self._pcg(b, np.zeros_like(b), False, tol, maxiter, recompute_every, verbose, rtol, bb)
+            x += e
+            del e
+        else:
+            x, it, history, bb = self._pcg(b, x, warm, tol, maxiter, recompute_every, verbose, rtol, bb)
         x[a0:] += mean
-        a0 = self._nsky + self.nflag
         shared = x[len(x) - self._nsh_loc :].copy() if self._root else None
         info = {"iterations": it, "converged": history[-1] <= tol, "residuals": np.array(history), "bb": bb,
                 "amplitudes": x[a0 : a0 + self.namp].copy(),
@@ -2929,17 +2958,25 @@ class GLS:
                 print(f"iter    0  |r|^2/|b|^2 = {history[-1]:.3e}  blocks {blocks}", flush=True)
 
         it, q = 0, None
+        # The true residual costs a product (~1.5 of those in float32): after recompute_every steps, then
+        # at intervals that double while the residual of the recursion has not drifted from it. A fixed longer
+        # interval is not safe: badly conditioned solves with float32 FFTs diverge from it within 20 steps
+        interval = check = recompute_every
         t = time.perf_counter()
         while it < maxiter and history[-1] > stop:
             q = self._apply(d, out=q)
             alpha = delta / self._dot(d, q)
             alphas.append(alpha)
             _axpy(x, alpha, d)
-            true_residual = (it + 1) % recompute_every == 0  # after every recompute_every-th step
+            _axpy(r, -alpha, q)
+            true_residual = it + 1 == check
             if true_residual:
-                r = b - self._apply(x, exact=True, out=q)  # true residual, avoids drift
-            else:
-                _axpy(r, -alpha, q)
+                true = b - self._apply(x, exact=True, out=q)
+                _axpy(r, -1.0, true)
+                drift, r = self._dot(r, r), true
+                interval = 2 * interval if drift <= _DRIFT * self._dot(r, r) else recompute_every
+                check += interval
+                del true
             z = self._precond_flat(r, out=z)
             delta_new = self._dot(r, z)
             betas.append(delta_new / delta)
@@ -2955,6 +2992,7 @@ class GLS:
                 z = self._precond_flat(r, out=z)
                 d = z.copy()
                 delta = self._dot(r, z)
+                interval, check = recompute_every, it + recompute_every
                 if talk:
                     print(f"restart at iteration {it}: {_ritz_summary(alphas, betas)}", flush=True)
                 alphas, betas = [], []
