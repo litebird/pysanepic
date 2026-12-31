@@ -119,13 +119,14 @@ def test_refills_are_linear():
     sig = [dataclasses.replace(d, tod=iqu_tod(sky, hp.ang2pix(nside, d.pointing.theta, d.pointing.phi), d.pointing.psi + d.pol_angle_rad)) for d in tot]
     noi = [dataclasses.replace(d, tod=t.tod - s.tod) for d, t, s in zip(tot, tot, sig)]
     params = GLSParameters(chunk_s=chunk / fs, pad_s=50.0, gaps=Gaps(margin_fill="conditional_mean", refill_iterations=2),
-                           tol=1e-26, min_pol_rcond=0.0)
+                           tol=1e-26, min_pol_rcond=1e-4)  # not 0: near-singular pixels amplify the rounding errors
     maps = [make_maps(x, nside, coordinates="E", params=params).maps for x in (tot, sig, noi)]
     seen = np.all(maps[0] != hp.UNSEEN, axis=0)
+    assert seen.sum() > 100
     diff = (maps[0] - maps[1] - maps[2])[:, seen]
     diff -= diff.mean(axis=1, keepdims=True)
     noise = maps[2][:, seen] - maps[2][:, seen].mean(axis=1, keepdims=True)
-    assert np.abs(diff).max() < 1e-6 * np.abs(noise).max()
+    assert np.abs(diff).max() < 1e-9 * np.abs(noise).max()
 
 
 def test_gaps_parameters():
@@ -886,6 +887,98 @@ def test_calibration_unsolved_pol():
     assert max(np.abs(g - g0).max() for g, g0 in zip(r.gains, true)) < 1e-8
     seen_i, seen_qu = r.maps[0] != hp.UNSEEN, r.maps[1] != hp.UNSEEN
     assert seen_qu.sum() < seen_i.sum() / 2 and np.array_equal(seen_i, r.hit_map > 0)
+
+
+@pytest.mark.parametrize("case", ["unsolved", "solved", "gain_tol"])
+def test_maps_of_last_solve_only(monkeypatch, case):
+    """The maps (the binned sky model, the sub-pixel conversion) are made for
+    the last solve alone, and are those of making them at every calibration
+    iteration, also with pixels whose Q/U are not solved: these are found
+    from the mask of the GLS as from the maps."""
+    import pysanepic.mapmaker as mapmaker
+    from pysanepic import CalibrationParameters
+
+    nside = 16 if case == "unsolved" else 8
+    data, _, sky = calibration_data(nside, 60_000, 10.0, 12_000)
+    data = data[:3] if case == "unsolved" else data
+    params = GLSParameters(chunk_s=1200.0, tol=1e-20, subpixel_order=0 if case == "gain_tol" else 1,
+                           **({} if case == "unsolved" else {"min_pol_rcond": 0.0}))
+    kw = dict(coordinates="E", params=params, sky_model=0.9 * sky, nthreads=2,
+              calibration=CalibrationParameters(gain_period_s=1200.0, n_iter=6 if case == "gain_tol" else 3,
+                                                gain_tol=1e-3 if case == "gain_tol" else None))
+    solve, result, mask = mapmaker._make_maps, mapmaker._Solution.result, mapmaker._mask_unsolved_pol
+    calls, cuts = [], []
+
+    def count(self):
+        calls.append(1)
+        return result(self)
+
+    monkeypatch.setattr(mapmaker._Solution, "result", count)
+    res = make_maps(data, nside, **kw)
+    assert len(calls) == 1 and res.calibration_iterations > 1
+
+    def eager(*a, **k):  # the maps at every solve
+        sol = solve(*a, **k)
+        eager.last = result(sol)
+        return sol
+
+    def check(fit, *a):
+        mask(fit, *a)
+        out = (eager.last.maps[1] == hp.UNSEEN) & (eager.last.hit_map > 0)
+        cuts.append(out.sum())
+        assert np.array_equal(out, np.zeros(out.size, bool) if fit.mask_gain is None else ~fit.mask_gain)
+
+    monkeypatch.setattr(mapmaker, "_make_maps", eager)
+    monkeypatch.setattr(mapmaker, "_mask_unsolved_pol", check)
+    ref = make_maps(data, nside, **kw)
+    assert len(cuts) == 1 and (cuts[0] > 0) == (case == "unsolved")
+    assert np.array_equal(res.maps, ref.maps) and np.array_equal(res.hit_map, ref.hit_map)
+    assert all(np.array_equal(a, b) for a, b in zip(res.gains, ref.gains))
+    if params.subpixel_order:
+        assert np.array_equal(res.gradient, ref.gradient)
+
+
+def test_warm_start_new_gls(monkeypatch):
+    """The GLS made again after the first calibration iteration (samples in
+    pixels without Q/U flagged) starts from the previous solution, also if the
+    last pixels hit are not the same (other nobs), with the flagged samples
+    from their values at the same samples: the second solve starts far below
+    |b| and the results are those of the cold start. The final maps with
+    another nobs start from 0."""
+    import pysanepic.mapmaker as mapmaker
+    from pysanepic import GLS, CalibrationParameters
+
+    nside = 16
+    data, _, _ = calibration_data(nside, 60_000, 10.0, 12_000)
+    data = data[:3]
+    mask = np.ones(12 * nside**2)
+    mask[12 * nside**2 // 2 - 100 : 12 * nside**2 // 2 + 100] = 0
+    last = max(d.pointing._pixels_psi_loc(nside, mapmaker._coordinates("E", ""), 1)[0].max() for d in data)
+    mask[last:] = 0  # the last pixel hit: only in the final GLS
+    kw = dict(coordinates="E", params=GLSParameters(chunk_s=1200.0, tol=1e-20, angle_dtype=np.float64),
+              calibration=CalibrationParameters(gain_period_s=1200.0, n_iter=3, mask=mask))
+    solve, first = GLS.solve, []
+
+    def spy(self, *a, **k):
+        m, info = solve(self, *a, **k)
+        first.append((self.nobs, info["residuals"][0], info["iterations"]))
+        return m, info
+
+    monkeypatch.setattr(GLS, "solve", spy)
+    warm = make_maps(data, nside, **kw)
+    nobs, r0, _ = zip(*first)
+    assert len(first) == 4 and nobs[3] > nobs[0]
+    assert r0[0] == 1.0 and max(r0[1:3]) < 0.1 and r0[3] == 1.0
+    monkeypatch.setattr(mapmaker, "_flag_values", lambda *a: None)
+    monkeypatch.setattr(mapmaker, "_start", lambda *a: (None, None))
+    cold = make_maps(data, nside, **kw)
+    assert first[5][1] == 1.0
+    assert max(np.abs(a - b).max() for a, b in zip(warm.gains, cold.gains)) < 1e-9
+    seen = cold.maps != hp.UNSEEN
+    assert np.array_equal(warm.maps != hp.UNSEEN, seen)
+    d = np.where(seen, warm.maps - cold.maps, 0.0)
+    d[0, seen[0]] -= d[0, seen[0]].mean()  # the I monopole is unconstrained
+    assert np.abs(d).max() < 1e-8 * np.abs(cold.maps[seen]).max()
 
 
 def test_sky_model_sampling():
