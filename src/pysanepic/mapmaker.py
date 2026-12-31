@@ -784,6 +784,12 @@ class Template:
         (:func:`~pysanepic.blm_templates`). Not in MapResult.templates; no
         period_s, common, sum_zero, mask or prior.
     prior : :class:`Prior` on the amplitudes (mean None: 0), or None (default).
+    unsolved_pol : apply the template also to the samples in pixels whose Q/U
+        are not solved (with period_s only). False (default): it is 0 there,
+        so that the polarized signal of those samples, not modelled, does not
+        bias the amplitudes, but the signal of the template stays in their
+        TOD. True for templates much larger than the polarization of the sky,
+        e.g. the HWP synchronous signal (:func:`~pysanepic.hwpss_templates`).
     """
 
     sky: np.ndarray | None = None
@@ -793,6 +799,7 @@ class Template:
     mask: np.ndarray | None = None
     fixed: bool = False
     prior: Prior | None = None
+    unsolved_pol: bool = False
 
     def __post_init__(self):
         if self.fixed and (self.period_s is not None or self.common or self.sum_zero or self.mask is not None
@@ -804,6 +811,8 @@ class Template:
             raise ValueError("Template.period_s must be None or > 0")
         if self.period_s is not None and (self.common or self.sum_zero):
             raise ValueError("Template: common and sum_zero need period_s None (one amplitude per detector)")
+        if self.unsolved_pol and self.period_s is None:
+            raise ValueError("Template: unsolved_pol needs amplitudes per period (period_s)")
         if self.common and self.sum_zero:
             raise ValueError("Template: a common amplitude summing to zero is 0; use one of common and sum_zero")
 
@@ -1829,7 +1838,8 @@ class _ChunkBuilder:
                     cols = []  # the templates with one amplitude in the chunk: one 2D array, one pass in the PCG
                     for name, t in det.templates.items():
                         if name in det.labels:
-                            self.templates.append((k, _padded(t, a, b, m, dt), _padded(det.labels[name], a, b, m, np.int32)))
+                            self.templates.append((k, _padded(t, a, b, m, dt), _padded(det.labels[name], a, b, m, np.int32),
+                                                   fit.templates[name].unsolved_pol))
                         else:
                             cols.append((t, fit.amplitudes.shared_label(name, d)))
                     if len(cols) == 1:

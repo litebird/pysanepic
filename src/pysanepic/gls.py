@@ -1564,7 +1564,8 @@ class GLS:
         this rank; several templates may share an amplitude, e.g. one gain per
         detector and period). Not applied to flagged samples, nor to samples in
         pixels whose Q/U are not solved (their polarized signal is not
-        modelled and would bias the amplitudes). solve() returns
+        modelled and would bias the amplitudes), unless the entry has a
+        fourth element, True: (k, values, labels, True). solve() returns
         the amplitudes in info["amplitudes"]; their preconditioner is the exact
         diagonal of T^T N^-1 T (own noise only, as for the pixels).
     shared_templates : list of (k, values, labels), or None
@@ -1847,9 +1848,9 @@ class GLS:
         # local amplitudes after the unknowns of flagged samples, then (on rank 0
         # only) the shared ones
         prior, shared_prior = self._check_prior(prior, "prior"), self._check_prior(shared_prior, "shared_prior")
-        self._tmpl, namp = self._parse_templates(templates)
+        self._tmpl, namp, keep = self._parse_templates(templates)
         self.namp = max(namp, len(prior[0]))
-        self._shared, nsh = self._parse_templates(shared_templates)
+        self._shared, nsh, keep_shared = self._parse_templates(shared_templates)
         comm = self.comm
         nsh = max(nsh, len(shared_prior[0]))
         self.nshared = nsh if comm is None else max(comm.allgather(nsh))
@@ -1865,9 +1866,10 @@ class GLS:
                 bad = np.zeros(ip.size, bool)
                 bad[valid] = ~self._solved[ip[valid]]
                 if bad.any():  # copies: the arrays may be the caller's (none if 0 already)
-                    for tmpl in (self._tmpl[k], self._shared[k]):
+                    for tmpl, kp in ((self._tmpl[k], keep[k]), (self._shared[k], keep_shared[k])):
                         tmpl[:] = [(np.where(bad.reshape(-1, *[1] * (v.ndim - 1)), 0, v).astype(v.dtype, copy=False)
-                                    if np.any(v[bad] != 0) else v, lab) for v, lab in tmpl]
+                                    if not everywhere and np.any(v[bad] != 0) else v, lab)
+                                   for (v, lab), everywhere in zip(tmpl, kp)]
         self.timings.mark("templates: Q/U mask")
         diag = self._template_diag(self._shared, self.nshared)
         self.timings.mark("templates: shared diagonal")
@@ -1899,13 +1901,14 @@ class GLS:
 
     def _parse_templates(self, templates):
         """Per chunk, the (values, labels) of its templates (0 where not applied;
-        values of template_dtype, labels int32 or one int), and the number of
-        amplitudes. Copies only where needed."""
+        values of template_dtype, labels int32 or one int), the number of
+        amplitudes, and per chunk whether each template is kept in the pixels
+        whose Q/U are not solved. Copies only where needed."""
         templates = list(templates or [])
 
         def parse(entry):
             """(k, values, labels, number of amplitudes) of one entry, or None."""
-            k, values, labels = entry
+            k, values, labels = entry[:3]
             bad = (self.ip[k] < 0) | (self.ip[k] >= self.nobs)
             if np.ndim(values) == 2:  # columns with one amplitude each
                 labels = np.asarray(labels, dtype=np.int64)
@@ -1934,12 +1937,13 @@ class GLS:
             return k, values, labels, n
 
         nw = min(self.nthreads, len(templates))  # numpy on whole chunks: the threads run in parallel
-        out, n = [[] for _ in self.ip], 0
-        for r in (map(parse, templates) if nw <= 1 else self._workers(nw).map(parse, templates)):
+        out, n, keep = [[] for _ in self.ip], 0, [[] for _ in self.ip]
+        for entry, r in zip(templates, map(parse, templates) if nw <= 1 else self._workers(nw).map(parse, templates)):
             if r is not None:
+                keep[r[0]].append(len(entry) > 3 and bool(entry[3]))
                 out[r[0]].append((r[1], r[2]))
                 n = max(n, r[3])
-        return out, n
+        return out, n, keep
 
     def _template_diag(self, tmpls, n):
         """Diagonal of T^T N^-1 T (own noise of each chunk) for this rank's

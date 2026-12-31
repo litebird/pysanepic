@@ -972,6 +972,52 @@ result = make_maps(data, nside, coordinates="G", params=params, templates=templa
   Pass `mmax` to choose it (as litebird_sim's
   `BeamConvolutionParameters.mmax`; `kmax` in ducc0).
 
+### HWP synchronous signal
+
+A rotating HWP gives a signal synchronous with its angle $\chi$
+(`DetectorData.hwp_angle`), much larger than the sky.
+{func}`~pysanepic.hwpss_templates` models it as a harmonic series with
+amplitudes drifting linearly in time (as in El Bouhargani et al. 2022):
+
+$$
+\sum_n (A_n + x\,C_n)\cos n\chi + (B_n + x\,D_n)\sin n\chi,
+$$
+
+with $x$ from $-1$ to $1$ in each period of `period_s`: $A_n, B_n$ are the
+amplitudes at the middle of the period and $C_n, D_n$ their change from the
+middle to the end.
+
+```python
+from pysanepic import hwpss_templates
+
+data, templates = hwpss_templates(data, harmonics=(1, 2, 3, 4), period_s=86400.0)
+result = make_maps(data, nside, params=params, templates=templates)
+result.templates["hwpss2_cos"]        # A_2: one array per DetectorData, one value per period
+result.templates["hwpss2_cos_drift"]  # C_2
+```
+
+- **Amplitudes**: one set per `DetectorData` and period (default: one
+  period), as with `Template(period_s=...)`; `drift=False` for constant
+  amplitudes in each period. A last period much shorter than the others, or
+  than a few turns of the HWP, constrains its amplitudes poorly.
+- **Harmonic 4** is that of the polarization, $\cos(2\psi + 4\chi - \ldots)$:
+  the two are separated by the variation of $\psi$ in the period, so the
+  period must be much longer than one spin.
+- **Pixels without Q/U**: the other templates are not applied to the samples
+  in pixels whose Q/U are not solved (`min_pol_hits`, `min_pol_rcond`),
+  because their polarization, not modelled, would bias the amplitudes. The
+  HWPSS left in those samples would be much worse, so these templates have
+  `Template(unsolved_pol=True)` and are applied there too. In noiseless tests
+  with 0.1% of the samples in such pixels and a white sky of 100 µK rms,
+  the largest map error is ~1 µK whatever the amplitude of the HWPSS (up to
+  1 K); without the option it grows with it, to 80 µK for 10 mK and 8 mK for
+  1 K. What is left is the polarization of those samples: flag them to remove
+  it too, losing I in those pixels.
+- **Memory**: 4 TODs per harmonic (2 without drift), in float64 for each
+  different `hwp_angle` array, and in `template_dtype` (float32) for each
+  detector during the solve: 64 bytes per sample and detector with 4
+  harmonics and drift. Fit only the harmonics needed.
+
 ### Masks
 
 Each fit has its own mask (1 for pixels used, 0 for pixels left out):
