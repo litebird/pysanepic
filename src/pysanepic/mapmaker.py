@@ -1212,7 +1212,7 @@ def _make_maps_refill(data, nside, coordinates, params, comm, nthreads, verbose)
             break
         if gaps.refill_tol:
             first.append(new.residuals[1])
-            if len(first) > 5 and first[-1] > first[-6] / 2:  # the same rule as the C++ -Y
+            if len(first) > 5 and first[-1] > first[-6] / 2:  # stagnation: not yet in the C++ -Y
                 res.converged = False  # even if the PCG of this refill reached tol
                 if verbose and root:
                     print(f"refill {k + 1}: residual {first[-1]:.3e} after one PCG iteration not 2 times below "
