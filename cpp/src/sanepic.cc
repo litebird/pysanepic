@@ -3456,13 +3456,6 @@ void fmodelTC(double *pp, long ns, fftw_complex *Fu){
 
 
 
-// The margin pixels come after the seen HEALPix pixels in the compressed numbering:
-// global compressed index >= nfirstedge (= npix - enpixvirt). ii + ipixmin is the
-// global index of the local (submap) index ii.
-//// EM iteration of the inpainting (-y): the data of each segment and detector are read back
-//// from their FFT (fdatas0, margins included), the margins are inpainted from d - P m'
-//// (Eq. 12 with m' = map, in the compressed pixels) and the data FFT again; the segment
-//// itself is unchanged
 // -r, Eq. (gain): for each (segment, detector) of this process, zeta = s~^t N^-1 (y; E[x]) and gamma =
 // s~^t N^-1 s~ (added to zeta[idet + iseg*ndet], gamma[...], iseg global), with s~ = P m + o on the observed
 // samples and 0 in the margins and the flagged samples, and (y; E[x]) = g' (z + o~), z the data in memory
@@ -3576,6 +3569,10 @@ void em_apply_gains(fftw_complex *fdatas0, const double *orbt, const double *gol
 }
 
 
+//// EM iteration of the inpainting (-y): the data of each segment and detector are read back
+//// from their FFT (fdatas0, margins included), the margins are inpainted from d - P m'
+//// (Eq. 12 with m' = map, in the compressed pixels) and the data FFT again; the segment
+//// itself is unchanged
 void em_refill_margins(fftw_complex *fdatas0, double *map, long *datatopix, long *indpix, double *psip,
 		       long npix, long ns, long marge, long ndet, long nseg, long iseg_min,
 		       unsigned char *segon, long lnr, double *SpN_all, bool polar, double *polardet,
@@ -3649,6 +3646,9 @@ void ReadFlags(unsigned char *flags, const char *filename, long imin, long imax)
   fclose(fp);
 }
 
+// The margin pixels come after the seen HEALPix pixels in the compressed numbering:
+// global compressed index >= nfirstedge (= npix - enpixvirt). ii + ipixmin is the
+// global index of the local (submap) index ii.
 void forceEdgePixZero(double *PNdtot, long nsmpix, long ipixmin, long nfirstedge, bool polar, bool GalBP){
     for (long ii=0;ii<nsmpix;ii++)
         if (ii + ipixmin >= nfirstedge){

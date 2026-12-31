@@ -137,6 +137,36 @@ def _detectors(d, flag_ext):
     return out
 
 
+def _add_flags(d):
+    """flag_<det>_f.bi: runs of 1 to 60 samples, some across segment boundaries, with glitches in the TOD."""
+    rng = np.random.default_rng(7)
+    for det in DETS:
+        flags = np.zeros(NS * NSEG, np.uint8)
+        for s0 in np.r_[rng.integers(0, NS * NSEG - 60, 80), np.arange(1, NSEG) * NS - 10]:
+            flags[s0 : s0 + rng.integers(1, 61)] = 1
+        flags.tofile(f"{d}/flag_{det}_f.bi")
+        tod = np.fromfile(f"{d}/data_{det}.bi")
+        tod[flags != 0] += 1e5
+        tod.tofile(f"{d}/data_{det}.bi")
+
+
+def _run_cpp_refills(exe, d, margin, niter, *extra):
+    """C++ -q 2 -G -y niter: the PCG iterations of each global iteration, as printed, and the output."""
+    cmd = ["mpirun", "-n", "4", exe, "-F", d, "-Z", f"{d}/pointings_", "-X", f"{d}/bolometer_info.txt",
+           "-d", "2", "-C", "det0", "-C", "det1", "-k", f"{d}/iSpf_", "-u", str(NS), "-l", str(NS),
+           "-n", str(NSEG), "-N", str(NSIDE), "-p", "1", "-E", "0", "-h", "0", "-i", "0",
+           "-e", "ref", "-O", f"{d}/map", "-m", str(margin), "-q", "2", "-G", "_f", "-y", str(niter), *extra]
+    run = subprocess.run(cmd, capture_output=True, text=True, env=_clean_mpi_env())
+    assert run.returncode == 0, f"SANEPIC failed:\n{run.stdout[-2000:]}\n{run.stderr[-2000:]}"
+    counts = []
+    for line in run.stdout.splitlines():
+        if line.startswith("iter = 0,"):
+            counts.append(0)
+        elif line.startswith("iter =") and counts:
+            counts[-1] += 1
+    return counts, run.stdout
+
+
 @pytest.mark.parametrize("reduce", [0.0, 30.0])
 def test_matches_cpp_flags_inpaint_iterations(reduce):
     """Runs of flagged samples and margins inpainted, then global iterations on
@@ -151,29 +181,9 @@ def test_matches_cpp_flags_inpaint_iterations(reduce):
     niter, margin, fs = (3 if not reduce else 12), 512, 19.0
     with tempfile.TemporaryDirectory() as d:
         _simulate(d)
-        rng = np.random.default_rng(7)
-        for det in DETS:  # runs of 1 to 60 samples, some across segment boundaries, glitches in the TOD
-            flags = np.zeros(NS * NSEG, np.uint8)
-            for s0 in np.r_[rng.integers(0, NS * NSEG - 60, 80), np.arange(1, NSEG) * NS - 10]:
-                flags[s0 : s0 + rng.integers(1, 61)] = 1
-            flags.tofile(f"{d}/flag_{det}_f.bi")
-            tod = np.fromfile(f"{d}/data_{det}.bi")
-            tod[flags != 0] += 1e5
-            tod.tofile(f"{d}/data_{det}.bi")
-        cmd = ["mpirun", "-n", "4", exe, "-F", d, "-Z", f"{d}/pointings_", "-X", f"{d}/bolometer_info.txt",
-               "-d", "2", "-C", "det0", "-C", "det1", "-k", f"{d}/iSpf_", "-u", str(NS), "-l", str(NS),
-               "-n", str(NSEG), "-N", str(NSIDE), "-p", "1", "-E", "0", "-h", "0", "-i", "0",
-               "-e", "ref", "-O", f"{d}/map", "-m", str(margin), "-q", "2", "-G", "_f", "-y", str(niter), "-S", "2"]
-        if reduce:
-            cmd += ["-Y", f"{reduce:g}"]
-        run = subprocess.run(cmd, capture_output=True, text=True, env=_clean_mpi_env())
-        assert run.returncode == 0, f"SANEPIC failed:\n{run.stdout[-2000:]}\n{run.stderr[-2000:]}"
-        counts = []  # PCG iterations of each global iteration, as printed by the C++
-        for line in run.stdout.splitlines():
-            if line.startswith("iter = 0,"):
-                counts.append(0)
-            elif line.startswith("iter =") and counts:
-                counts[-1] += 1
+        _add_flags(d)
+        extra = ["-S", "2"] + (["-Y", f"{reduce:g}"] if reduce else [])
+        counts, _ = _run_cpp_refills(exe, d, margin, niter, *extra)
         gaps = Gaps(unknowns="offset", fill="conditional_mean", margin_fill="conditional_mean",
                     refill_iterations=niter, refill_tol=1 / reduce if reduce else None)
         params = GLSParameters(chunk_s=NS / fs, pad_s=margin / fs, gaps=gaps, preconditioner="jacobi", min_pol_rcond=0.0, tol=1e-15)
@@ -194,6 +204,39 @@ def test_matches_cpp_flags_inpaint_iterations(reduce):
     diff[0][seen] -= diff[0][seen].mean()  # the I monopole is (almost) unconstrained
     print(f"PCG iterations python {res.solve_iterations}, C++ {counts}, max |diff| / max |ref| {np.abs(diff).max() / np.abs(ref).max():.1e}")
     # ~5e-7 here: Q/U solved in every pixel as in the C++ (no min_pol_rcond), some with few hits
+    assert np.abs(diff).max() < 1e-5 * np.abs(ref).max(), np.abs(diff).max(axis=1)
+
+
+def test_matches_cpp_refill_stagnation():
+    """With a tol that is never reached, both codes stop on stagnation at the
+    same refill (C++ -Y, Gaps.refill_tol) with the same maps. The loose
+    fill_tol (C++ -Q) sets the floor of the residual, ~4e-18, above the
+    rounding errors: there 2 r[k] / r[k - 20] goes from ~0.4 to ~1.4 in one
+    refill, so the refill of the stop does not depend on the rounding."""
+    exe = os.environ.get("SANEPIC_BIN", ROOT / "cpp/sanepic")
+    if not Path(exe).exists():
+        pytest.skip(f"{exe} not found")
+    niter, margin, fs, tol, maxiter, fill_tol = 60, 512, 19.0, 1e-40, 400, 1e-7
+    with tempfile.TemporaryDirectory() as d:
+        _simulate(d)
+        _add_flags(d)
+        counts, out = _run_cpp_refills(exe, d, margin, niter, "-S", str(niter), "-Y", "30", "-T", str(tol),
+                                       "-t", str(maxiter), "-Q", str(fill_tol))
+        gaps = Gaps(unknowns="offset", fill="conditional_mean", margin_fill="conditional_mean",
+                    refill_iterations=niter, refill_tol=1 / 30, fill_tol=fill_tol)
+        params = GLSParameters(chunk_s=NS / fs, pad_s=margin / fs, gaps=gaps, preconditioner="jacobi",
+                               min_pol_rcond=0.0, tol=tol, maxiter=maxiter)
+        res = make_maps(_detectors(d, "_f"), NSIDE, coordinates="E", params=params)
+        ref = np.array([read_map(f"{d}/map_{c}_ref_{len(counts)}", NSIDE) for c in "IQU"])
+    print(f"PCG iterations python {res.solve_iterations}, C++ {counts}")
+    assert "not 2 times below its value 20 global iterations before" in out
+    assert 20 < len(counts) - 1 < niter and not res.converged, counts
+    assert len(res.solve_iterations) == len(counts), (res.solve_iterations, counts)
+    maps = np.where(res.maps == hp.UNSEEN, 0.0, res.maps)
+    assert np.array_equal(maps != 0, ref != 0)
+    seen = ref[0] != 0
+    diff = maps - ref
+    diff[0][seen] -= diff[0][seen].mean()  # the I monopole is (almost) unconstrained
     assert np.abs(diff).max() < 1e-5 * np.abs(ref).max(), np.abs(diff).max(axis=1)
 
 
