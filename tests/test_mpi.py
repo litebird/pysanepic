@@ -63,15 +63,16 @@ def test_make_maps_mpi_padding():
         assert np.abs(res.maps[seen] - ref.maps[seen]).max() < 1e-8 * np.abs(ref.maps[seen]).max()
 
 
-def test_flag_inpaint_iterations_mpi():
-    """flag_method "inpaint" with inpainted margins and global iterations
-    (pad_iterations, then pad_reduce), halves of each detector on different
-    ranks (each half two whole chunks): the serial result, the same PCG
-    iterations at every global iteration to 2 % (the sums in another order;
-    with pad_reduce, the global iterations may stop one apart), on every rank."""
+def test_flag_refills_mpi():
+    """Runs of flagged samples and margins filled with their conditional mean,
+    with refills (refill_iterations, then refill_tol), halves of each
+    detector on different ranks (each half two whole chunks): the serial
+    result, the same PCG iterations at every solve to 2 % (the sums in
+    another order; with refill_tol, the refills may stop one apart), on
+    every rank."""
     import healpy as hp
 
-    from pysanepic import GLSParameters, make_maps
+    from pysanepic import Gaps, GLSParameters, make_maps
     from builders import four_detectors
     from test_mapmaker import _flagged
 
@@ -83,24 +84,25 @@ def test_flag_inpaint_iterations_mpi():
     halves = [dataclasses.replace(d, tod=d.tod[sl], flags=d.flags[sl], pointing=dataclasses.replace(
         d.pointing, theta=d.pointing.theta[sl], phi=d.pointing.phi[sl], psi=d.pointing.psi[sl]))
         for d in data for sl in (slice(0, n // 2), slice(n // 2, n))]
-    common = dict(chunk_s=1200.0, pad_s=300.0, pad_fill="inpaint", flag_method="inpaint")  # default min_pol_rcond: well-conditioned Q/U
-    for extra, exact in ((dict(pad_iterations=3, tol=1e-15), True), (dict(pad_iterations=30, pad_reduce=30.0, tol=1e-9), False)):
-        kw = dict(coordinates="E", params=GLSParameters(**common, **extra))
+    fills = dict(unknowns="offset", fill="conditional_mean", margin_fill="conditional_mean")
+    for extra, tol, exact in ((dict(refill_iterations=3), 1e-15, True), (dict(refill_iterations=30, refill_tol=1 / 30), 1e-9, False)):
+        # default min_pol_rcond: well-conditioned Q/U
+        kw = dict(coordinates="E", params=GLSParameters(chunk_s=1200.0, pad_s=300.0, gaps=Gaps(**fills, **extra), tol=tol))
         res = make_maps(halves[comm.rank :: comm.size], nside, comm=comm, **kw)
         ref = make_maps(halves, nside, **kw)  # on every rank: the serial result
         assert np.array_equal(res.hit_map, ref.hit_map)
         if exact:
-            assert len(res.pad_iterations) == len(ref.pad_iterations)
-            assert all(abs(a - b) <= max(2, 0.02 * b) for a, b in zip(res.pad_iterations, ref.pad_iterations)), (res.pad_iterations, ref.pad_iterations)
+            assert len(res.solve_iterations) == len(ref.solve_iterations)
+            assert all(abs(a - b) <= max(2, 0.02 * b) for a, b in zip(res.solve_iterations, ref.solve_iterations)), (res.solve_iterations, ref.solve_iterations)
         else:  # stopped by tol (collective decision), on every rank
-            assert len(res.pad_iterations) < 31 and res.converged, res.pad_iterations
-            assert abs(len(res.pad_iterations) - len(ref.pad_iterations)) <= 1, (res.pad_iterations, ref.pad_iterations)
+            assert len(res.solve_iterations) < 31 and res.converged, res.solve_iterations
+            assert abs(len(res.solve_iterations) - len(ref.solve_iterations)) <= 1, (res.solve_iterations, ref.solve_iterations)
         seen = ref.maps != hp.UNSEEN
         assert np.array_equal(res.maps != hp.UNSEEN, seen)
         diff = np.abs(res.maps[seen] - ref.maps[seen]).max() / np.abs(ref.maps[seen]).max()
         assert diff < (1e-6 if exact else 1e-4), diff
         if comm.rank == 0:
-            print(f"flag inpaint MPI {comm.size} ranks: PCG {res.pad_iterations} (serial {ref.pad_iterations}), max rel diff {diff:.1e}")
+            print(f"flag refills MPI {comm.size} ranks: PCG {res.solve_iterations} (serial {ref.solve_iterations}), max rel diff {diff:.1e}")
 
 
 def test_make_maps_mpi_subpixel_sky_model():
@@ -318,20 +320,28 @@ def test_flags_mpi():
     flags[0, 20:26] = flags[1, 80:120] = True
     pix[flags] = (-1 - np.arange(ns))[None].repeat(nchunk, 0)[flags]  # one unknown per sample
     mine = slice(comm.rank, None, comm.size)
-    rules = [("marginalize", None), ("act", None), ("act", 3),
-             ("act", lambda n, fs: 1 + np.ceil(n / fs / 2).astype(int)),
-             ("act", lambda n, fs: np.maximum(1, n - 1)), ("fill", None)]
-    for method, rule in rules:
-        # "fill" receives the same finite gap filling on every partition.
-        kw = dict(min_pol_rcond=0.0, flag_method=method,
-                  flag_sampling_rate_hz=10.0 if method == "act" else None, act_ncoeff=rule)
-        g = GLS(pix[mine], psi[mine], w[mine], comm=comm, **kw)
+    from pysanepic import NO_UNKNOWNS, Polynomial
+    from pysanepic.gaps import _flag_runs
+
+    def polynomials(rule):
+        runs = [_flag_runs(f) for f in flags]
+        return [np.column_stack([a, b, Polynomial(ncoeff=rule)._counts(b - a, 10.0)]) for a, b in runs]
+
+    rules = [("sample", None), ("polynomial", None), ("polynomial", 3),
+             ("polynomial", lambda n, fs: 1 + np.ceil(n / fs / 2).astype(int)),
+             ("polynomial", lambda n, fs: np.maximum(1, n - 1)), ("none", None)]
+    for unknowns, rule in rules:
+        # "none": the same finite TOD (filled) on every partition, no unknowns.
+        labels = np.where(flags, NO_UNKNOWNS, pix) if unknowns == "none" else pix
+        polys = polynomials(rule) if unknowns == "polynomial" else None
+        g = GLS(labels[mine], psi[mine], w[mine], comm=comm, min_pol_rcond=0.0,
+                polynomials=None if polys is None else polys[mine])
         m, info = g.solve(tod[mine], tol=1e-24)
         assert info["converged"]
-        if method == "fill":
+        if unknowns == "none":
             assert g.nflag == 0
         if comm.rank == 0:
-            ms, _ = GLS(pix, psi, w, **kw).solve(tod, tol=1e-24)
+            ms, _ = GLS(labels, psi, w, min_pol_rcond=0.0, polynomials=polys).solve(tod, tol=1e-24)
             assert np.allclose(m, ms, rtol=1e-9, atol=1e-12 * np.abs(ms).max())
 
 
@@ -360,7 +370,7 @@ def test_flags0_rank_without_flags_mpi():
 
 def test_conditional_fill_mpi():
     """Conditional means, also for groups and padding, are partition invariant."""
-    from pysanepic import (CommonMode, DetectorData, DetectorGroup, GapFill, GLSParameters,
+    from pysanepic import (CommonMode, DetectorData, DetectorGroup, Gaps, GLSParameters,
                           OneOverFNoise, Pointing, make_maps)
 
     comm = MPI.COMM_WORLD
@@ -382,7 +392,7 @@ def test_conditional_fill_mpi():
                                     sampling_rate_hz=fs, noise=OneOverFNoise(net_ukrts=40., fknee_hz=0.5, fmin_hz=0.05)))
         groups.append(DetectorGroup(detectors=dets, modes=[CommonMode(coupling=np.array([1., 0.8]),
                       noise=OneOverFNoise(net_ukrts=60., fknee_hz=0.8, fmin_hz=0.05))]))
-    params = GLSParameters(flag_method=GapFill(mode="conditional_mean"), pad_s=0.5,
+    params = GLSParameters(gaps=Gaps(unknowns=None, fill="conditional_mean", margin_fill="conditional_mean"), pad_s=0.5,
                            angle_dtype=np.float64, tol=1e-20)
     for grouped in (False, True):
         data = groups if grouped else [d for g in groups for d in g.detectors]
@@ -392,7 +402,7 @@ def test_conditional_fill_mpi():
             ref = make_maps(data, 1, coordinates="E", params=params, sky_model=sky)
             assert np.array_equal(result.hit_map, ref.hit_map)
             assert np.allclose(result.maps, ref.maps, rtol=1e-10, atol=1e-10)
-            assert result.gap_fill_iterations == ref.gap_fill_iterations > 0  # maximum over the ranks
+            assert result.fill_iterations == ref.fill_iterations > 0  # maximum over the ranks
 
 
 
@@ -591,7 +601,7 @@ def test_node_shared_map():
 if __name__ == "__main__":
     test_mpi_matches_serial()
     test_make_maps_mpi_padding()
-    test_flag_inpaint_iterations_mpi()
+    test_flag_refills_mpi()
     test_make_maps_mpi_subpixel_sky_model()
     test_more_ranks_than_pixels()
     test_mpi_count_check()

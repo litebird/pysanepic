@@ -49,7 +49,7 @@ times faster. With 96 chunks of a day, 48 threads and one process, 10 PCG
 iterations took 14.6 s instead of 60.4 s (float32 FFTs), 16.9 s instead of
 89.6 s (float64), with the same result.
 
-The unknowns of flagged samples (`flag_method="marginalize"`, one per sample)
+The unknowns of flagged samples (`Gaps(unknowns="sample")`, one per sample)
 belong to one chunk each, so the threads add $P^T$ to them in place, and the
 updates and dot products of the PCG vectors (pixels, flagged samples,
 amplitudes) are numba kernels on all the threads; the dot products are summed
@@ -176,28 +176,28 @@ without SVML calls a slow scalar libm, 10 times slower). With padding
   8 bytes per sample more (its binned map is put back). Measured with
   calibration and 4 TOD templates: 47 bytes per sample at the peak (163
   before 0.6).
-- Flagged samples with `flag_method="marginalize"`: ~70 bytes per flagged
+- Flagged samples with `Gaps(unknowns="sample")`: ~70 bytes per flagged
   sample, on the process that holds it (its share of the PCG vectors);
   ~70 bytes per run with `"offset"` (the same cost for isolated flags).
-  `"act"` has ~70 bytes per Legendre coefficient and 32 bytes per run with
+  `Polynomial` has ~70 bytes per Legendre coefficient and 32 bytes per run with
   more than one coefficient; the basis is evaluated without stored columns.
   High orders use discrete orthonormal polynomials in the same cut space,
   with three temporary float64 vectors per active gap (24 bytes per gap
   sample per worker), rather than an allocated samples-by-coefficients matrix.
   Constant cuts use the existing offset kernels without run metadata.
-  `GapFill` has no extra PCG unknowns: without padding it stores 8 bytes
+  `Gaps(unknowns=None)` has no extra PCG unknowns: without padding it stores 8 bytes
   per flag (synthetic values) and views of the TOD and flag masks, filling
   one temporary chunk per worker. With padding the filled, padded TOD is
   stored as for the other methods. Split gaps have no unknowns.
-  Conditional filling (`GapFill.mode`) adds one temporary solve per chunk or
+  The conditional fills add one temporary solve per chunk or
   common-mode group: a few gap-sized CG vectors and full-FFT work arrays.
   The default sine preconditioner adds one gap-sized vector of diagonal
   scales and inverse spectra for distinct long-gap lengths per detector
   (at most another gap-sized vector). Its setup and application use no dense
-  gap matrices. Use `GapFill(preconditioner=None)` for cost comparisons.
+  gap matrices. Use `Gaps(fill_preconditioner=None)` for cost comparisons.
   All detectors of a common-mode group are processed together. It is not
   guaranteed faster than exact marginalization; long gaps can slow this
-  inner solve too. No gap unknowns persist in the map PCG.
+  inner solve too. With `unknowns=None`, no gap unknowns persist in the map PCG.
 - Prior means are kept only for template amplitudes during PCG. A full
   shift vector is allocated only for nonzero means, collectively with MPI,
   and released before PCG starts. This saves one float64 vector of the

@@ -120,58 +120,72 @@ PCG needs a few tens of iterations, while a steep 1/f noise
 ## Padding
 
 With `pad_s > 0`, each chunk is extended by `pad_s` seconds on both sides,
-filled with zeros or with an extrapolation of the data. Each margin is
-assigned to its own *virtual pixel*, an intensity offset solved together with
-the maps and then discarded, so the padding does not enter the maps.
+filled with zeros, an extrapolation of the data or the conditional mean of
+the noise (`Gaps.margin_fill`). Each margin is assigned to its own *virtual
+pixel*, an intensity offset solved together with the maps and then
+discarded, so the padding does not enter the maps.
 
 ## Flagged samples
 
-With `"marginalize"` or `"offset"`, flagged samples point to *local unknowns*: intensity-only values that are
-not pixels of the map and belong to the process holding the samples, so they
-take no part in the reduce-scatter and allgather of the PCG; their TOD is set
-to 0. With one unknown per sample (`flag_method="marginalize"`) the solution
-is the exact GLS without the flagged samples: each of them is fitted freely,
-which is the same as removing it from the data while keeping the noise
-correlations of the others. With one unknown per run (`"offset"`) the zeros
-are exactly described by the offset, so there is no bias. The preconditioner
-of a local unknown is its diagonal element of $P^T N^{-1} P$. Long runs can
-instead split the chunk (`split_gap_s`), see
-[flagged samples](parameters.md#flagged-samples).
+The runs of flagged samples shorter than `split_gap_s` and the margins are
+the missing samples of a chunk; `GLSParameters.gaps` ({class}`~pysanepic.Gaps`)
+sets their unknowns and their TOD, see
+[flagged samples and margins](parameters.md#flagged-samples-and-margins).
 
-`flag_method=ACTCuts(...)` instead fits a small Legendre series in each contiguous
-cut, with the coefficient counts of Naess et al. (2025), Sect. 3.3.3. For
-zero-filled flagged TOD, the joint design is [P, C], with P zero on cuts and
-C supported only there. C and C^T are evaluated by recurrence without a
-stored design matrix, and the coefficients occupy local PCG state like the
-other flag unknowns. The preconditioner is the exact diagonal C^T N^-1 C
-for each chunk's own noise (direct sums for short cuts, FFT autocorrelations
-for long ones). This is exact for the restricted cut model, generally not
-equivalent to marginalizing every missing sample; no noise draw is needed.
-At high orders a discrete orthonormal Gram basis replaces the sampled
-Legendre basis, preserving its span and coefficient count. The Hahn
-difference equation gives stable high-degree columns without storing a
+With `Gaps(unknowns="sample")` (default) or `"offset"`, flagged samples point
+to *local unknowns*: intensity-only values that are not pixels of the map and
+belong to the process holding the samples, so they take no part in the
+reduce-scatter and allgather of the PCG; their TOD is set to 0. With one
+unknown per sample the solution is the exact GLS without the flagged
+samples: each of them is fitted freely, which is the same as removing it
+from the data while keeping the noise correlations of the others. With one
+unknown per run (`"offset"`) the zeros are exactly described by the offset,
+so there is no bias. The preconditioner of a local unknown is its diagonal
+element of $P^T N^{-1} P$ (or a sine-transform block for long runs,
+`flag_preconditioner`). Long runs can instead split the chunk
+(`split_gap_s`).
+
+`Gaps(unknowns=Polynomial(...))` instead fits a small Legendre series in
+each run, with the coefficient counts of Naess et al. (2025), Sect. 3.3.3.
+For zero-filled flagged TOD, the joint design is [P, C], with P zero on the
+runs and C supported only there. C and C^T are evaluated by recurrence
+without a stored design matrix, and the coefficients occupy local PCG state
+like the other flag unknowns. The preconditioner is the exact diagonal
+C^T N^-1 C for each chunk's own noise (direct sums for short runs, FFT
+autocorrelations for long ones). This is exact for the restricted model,
+generally not equivalent to marginalizing every missing sample; no noise
+draw is needed. At high orders a discrete orthonormal Gram basis replaces
+the sampled Legendre basis, preserving its span and coefficient count. The
+Hahn difference equation gives stable high-degree columns without storing a
 design matrix; a full sample count still uses identity.
 
-With `flag_method=GapFill(...)`, flagged samples instead have zero pointing and
-template rows, without local unknowns. The operator is the sky/template
-block of the extended normal matrix, omitting the Schur correction from
-marginalization. Its RHS uses gap-filled data (by default a local line plus
-white noise, seeded by `GapFill.seed`), including the correlations from the filled samples
-to the valid ones. This is the approximate treatment of Patanchon et al.
-(2008), Sect. 3.6, and can bias the signal; it is not equivalent to `"offset"`.
+With `Gaps(unknowns=None)`, flagged samples instead have zero pointing and
+template rows, without local unknowns (the label `NO_UNKNOWNS` in
+{class}`~pysanepic.GLS`). The operator is the sky/template block of the
+extended normal matrix, omitting the Schur correction from marginalization.
+Its RHS uses filled data, including the correlations from the filled
+samples to the valid ones. With `fill="linear"` (a local line plus white
+noise) this is the approximate treatment of Patanchon et al. (2008),
+Sect. 3.6, and can bias the signal.
 
-`GapFill(mode="constrained")` replaces the local white-noise fill by a Gaussian
-draw conditional on valid noise residuals after subtracting `sky_model`.
-It solves Q_ff x = -Q_fu r_u + g_f with Cov(g)=Q; `mode="conditional_mean"`
-omits g. FFTs apply Q without dense time matrices. DetectorGroup fills use
-the joint common-mode model; padding is unobserved and included among the
-missing samples. The fill is fixed during the map solve: this supplies a
-conditional noise realization, not a joint Gibbs or exact GLS map algorithm.
-The inner solve uses PCG with independent own-noise sine-transform blocks
-for long gaps and diagonal scaling for short gaps. Cross-gap and detector
+The conditional fills (`fill="conditional_mean"` or `"conditional_draw"`,
+`margin_fill="conditional_mean"`) are the mean, or a Gaussian draw, of the
+noise in the missing samples conditional on the valid residuals after
+subtracting a sky estimate (`sky_model`, or the previous maps in the
+refills). They solve Q_ff x = -Q_fu r_u + g_f with Cov(g)=Q; the mean omits
+g. FFTs apply Q without dense time matrices, on one circle per chunk
+rotated so that its two margins are one gap. DetectorGroup fills use the
+joint common-mode model. The fill is fixed during the map solve. The inner
+solve uses a CG with independent own-noise sine-transform blocks for long
+runs and diagonal scaling for short ones; cross-run and detector
 correlations remain in Q_ff. The preconditioner changes convergence, not the
 model or the true-residual acceptance criterion; it can be disabled with
-`GapFill(preconditioner=None)`.
+`Gaps(fill_preconditioner=None)`.
+
+With `refill_iterations`, the missing samples with a conditional mean are
+filled again after each solve from the TOD minus the sky of its maps, with
+no unknowns (their offsets removed), and the PCG restarts from the previous
+solution: an EM algorithm that converges to the GLS without them.
 
 ## Calibration
 
@@ -196,8 +210,8 @@ samples are then out of every fit, but still in the maps, calibrated with the
 gains of the previous iteration, and the iterations would converge slowly
 (~2x each with few detectors): after the first iteration they are flagged like
 those out of every mask (one more GLS setup, only if there are such pixels).
-Likewise a `mask` flags its samples during the iterations (with
-`flag_method`), and one last solve with the final gains makes the maps
+Likewise the samples out of a `mask` get one unknown each during the
+iterations, and one last solve with the final gains makes the maps
 with all the samples. A gain common to all periods and detectors is
 degenerate with the scale of the map except through the part of $D$ that is
 not fixed on the sky, the orbital dipole: it sets the absolute calibration.
@@ -248,14 +262,15 @@ of $A x = e_j$ ($\Pi e_j$), one PCG solve per shared amplitude
 - polarization efficiency, ideal HWP and rotation between coordinate systems;
 - noise weights computed from (NET, $f_\text{knee}$, α, $f_\text{min}$),
   or from a tabulated spectrum given as arrays rather than read from files;
-- zero padding (`pad_fill="zeros"`) besides SANEPIC's extrapolation, and
-  margins inpainted with the conditional mean of the noise
-  (`pad_fill="inpaint"`), and global iterations that inpaint them from the
-  TOD minus the previous maps with fixed margin offsets
-  (`pad_iterations`, the C++ `-y`, with `pad_reduce`, the C++ `-Y`);
+- zero padding (`Gaps(margin_fill="zero")`) besides SANEPIC's
+  extrapolation, margins filled with the conditional mean of the noise
+  (`margin_fill="conditional_mean"`, the C++ `-q 2`), and refills from the
+  TOD minus the previous maps without margin offsets
+  (`refill_iterations`, the C++ `-y`, with `refill_tol`, the inverse of the
+  C++ `-Y`);
 - flagged samples (the C++ code reads the options `-g` and `-M` but does
-  not use them; it has `-G` for the runs of flagged samples inpainted as the
-  margins, `flag_method="inpaint"`);
+  not use them; it has `-G` for the runs of flagged samples filled as the
+  margins, `Gaps(unknowns="offset", fill="conditional_mean")`);
 - calibration on the dipole and template fitting;
 - MPI without a master process: each process handles its own data, and the
   PCG state is distributed over the processes by pixel (see
