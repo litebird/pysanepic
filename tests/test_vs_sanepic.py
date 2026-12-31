@@ -19,7 +19,7 @@ import healpy as hp
 import numpy as np
 import pytest
 
-from pysanepic import GLS, DetectorData, GLSParameters, Pointing, make_maps
+from pysanepic import GLS, DetectorData, Gaps, GLSParameters, Pointing, make_maps
 from pysanepic.sanepic_io import noise_weights, pointingshift, read_bolometer_info, read_inputs, read_map
 
 ROOT = Path(__file__).parents[1]
@@ -140,8 +140,9 @@ def _detectors(d, flag_ext):
 @pytest.mark.parametrize("reduce", [0.0, 30.0])
 def test_matches_cpp_flags_inpaint_iterations(reduce):
     """Runs of flagged samples and margins inpainted, then global iterations on
-    the previous maps (C++ -q 2 -G -y [-Y], GLSParameters pad_fill/flag_method
-    "inpaint", pad_iterations [pad_reduce]): the same PCG iterations at every
+    the previous maps (C++ -q 2 -G -y [-Y]; Gaps(unknowns="offset",
+    fill="conditional_mean", margin_fill="conditional_mean",
+    refill_iterations[, refill_tol=1/Y])): the same PCG iterations at every
     global iteration and the same maps. -S 2: only the maps of the global
     iterations 0, 2 and the last are written."""
     exe = os.environ.get("SANEPIC_BIN", ROOT / "cpp/sanepic")
@@ -173,8 +174,9 @@ def test_matches_cpp_flags_inpaint_iterations(reduce):
                 counts.append(0)
             elif line.startswith("iter =") and counts:
                 counts[-1] += 1
-        params = GLSParameters(chunk_s=NS / fs, pad_s=margin / fs, pad_fill="inpaint", flag_method="inpaint",
-                               pad_iterations=niter, pad_reduce=reduce, preconditioner="jacobi", min_pol_rcond=0.0, tol=1e-15)
+        gaps = Gaps(unknowns="offset", fill="conditional_mean", margin_fill="conditional_mean",
+                    refill_iterations=niter, refill_tol=1 / reduce if reduce else None)
+        params = GLSParameters(chunk_s=NS / fs, pad_s=margin / fs, gaps=gaps, preconditioner="jacobi", min_pol_rcond=0.0, tol=1e-15)
         res = make_maps(_detectors(d, "_f"), NSIDE, coordinates="E", params=params)
         last = len(counts) - 1
         written = sorted(int(f.name.rsplit("_", 1)[1]) - 1 for f in Path(d).glob("map_I_ref_*"))
@@ -182,15 +184,15 @@ def test_matches_cpp_flags_inpaint_iterations(reduce):
     assert written == sorted({*range(0, last + 1, 2), last}), (written, counts)
     if reduce:
         assert last < niter, counts  # stopped by the criterion at the start of a global iteration
-    assert len(res.pad_iterations) == len(counts), (res.pad_iterations, counts)
+    assert len(res.solve_iterations) == len(counts), (res.solve_iterations, counts)
     # the same path, the sums in another order (FFTW / ducc0, MPI / threads): ~350 iterations agree to 1-2
-    assert all(abs(a - b) <= max(2, 0.02 * b) for a, b in zip(res.pad_iterations, counts)), (res.pad_iterations, counts)
+    assert all(abs(a - b) <= max(2, 0.02 * b) for a, b in zip(res.solve_iterations, counts)), (res.solve_iterations, counts)
     maps = np.where(res.maps == hp.UNSEEN, 0.0, res.maps)
     assert np.array_equal(maps != 0, ref != 0)
     seen = ref[0] != 0
     diff = maps - ref
     diff[0][seen] -= diff[0][seen].mean()  # the I monopole is (almost) unconstrained
-    print(f"PCG iterations python {res.pad_iterations}, C++ {counts}, max |diff| / max |ref| {np.abs(diff).max() / np.abs(ref).max():.1e}")
+    print(f"PCG iterations python {res.solve_iterations}, C++ {counts}, max |diff| / max |ref| {np.abs(diff).max() / np.abs(ref).max():.1e}")
     # ~5e-7 here: Q/U solved in every pixel as in the C++ (no min_pol_rcond), some with few hits
     assert np.abs(diff).max() < 1e-5 * np.abs(ref).max(), np.abs(diff).max(axis=1)
 

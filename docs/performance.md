@@ -12,8 +12,10 @@ the mask only there. In each application of $P^T N^{-1} P$:
 
 1. every process projects the full search direction on its samples ($P$),
    applies $N^{-1}$ and accumulates $P^T$ in a full-size map;
-2. a **reduce-scatter** sums these maps over the processes and delivers to
-   each one only its own pixels, where the PCG algebra is done;
+2. these maps are summed over the processes and each one takes only its own
+   pixels, where the PCG algebra is done: the processes of a node have them
+   in shared memory and each one sums a part of the pixels with its threads,
+   then a **reduce-scatter** sums the nodes;
 3. an **allgather** rebuilds the full search direction on every process for
    the next $P$.
 
@@ -49,7 +51,7 @@ times faster. With 96 chunks of a day, 48 threads and one process, 10 PCG
 iterations took 14.6 s instead of 60.4 s (float32 FFTs), 16.9 s instead of
 89.6 s (float64), with the same result.
 
-The unknowns of flagged samples (`flag_method="marginalize"`, one per sample)
+The unknowns of flagged samples (`Gaps(unknowns="sample")`, one per sample)
 belong to one chunk each, so the threads add $P^T$ to them in place, and the
 updates and dot products of the PCG vectors (pixels, flagged samples,
 amplitudes) are numba kernels on all the threads; the dot products are summed
@@ -65,20 +67,26 @@ process) the PCG went from 990 to 370 s, the GLS from 1470 to 850 s. With
 templates, GLS setup, PCG, maps).
 
 The private maps are used if all of them fit in 4 GB (nside 512: 75 MB per
-thread); otherwise, and with one chunk or one thread, each chunk is
-processed by all the threads: in $P^T$ each thread owns a range of pixels,
-chosen so that the ranges hold the same number of this process's samples,
-reads the pixel indices of the whole chunk but adds only the samples of its
-own pixels, so the threads share one map without races. Chunks of a
-`DetectorGroup` (common modes) are always processed this way.
+thread, 200 MB with `subpixel_order=2`); only the blocks of pixels hit by each
+thread are summed. Otherwise the threads share one map: for $P^T$ the samples
+of each chunk are listed by pixels once per solve (4 bytes per sample), and each
+thread adds those of its own pixels. With one chunk or one thread, and for the
+chunks of a `DetectorGroup` (common modes), each chunk is processed by all the
+threads: each one reads all the pixel indices of the chunk and adds only the
+samples of its own range of pixels.
 
-During setup, coverage uses at most 8 workers and a separate budget of
-512 MiB per process for their full-sky accumulators (56 bytes per pixel
-each). At least one accumulator is required even if it exceeds the budget.
-Workers are summed in place into the first accumulator; the others are
-released, without allocating another full coverage array. At high nside
-this reduces coverage parallelism to limit memory. Different worker counts
-can change the grouping of floating-point sums.
+The chunks are the unit of work of the threads: with 12 chunks and 7 threads two
+threads wait while the others process their second chunk (14% of the thread
+time of the product). Little is lost: splitting the last chunks among all the
+threads made the PCG only 1% faster on a node of Leonardo (112 cores), where
+the threads are limited by the memory bandwidth.
+
+During setup, the coverage uses up to 8 workers, each with its full-sky
+accumulator (56 bytes per pixel, 296 with `subpixel_order=2`), if they fit in
+512 MiB per process. Otherwise there is one accumulator for all the threads,
+which share the samples of each chunk by pixels: the same sums as one
+thread, bit by bit. Different worker counts below the budget can change the
+grouping of floating-point sums.
 
 ### Full maps per process or per node
 
@@ -176,28 +184,28 @@ without SVML calls a slow scalar libm, 10 times slower). With padding
   8 bytes per sample more (its binned map is put back). Measured with
   calibration and 4 TOD templates: 47 bytes per sample at the peak (163
   before 0.6).
-- Flagged samples with `flag_method="marginalize"`: ~70 bytes per flagged
+- Flagged samples with `Gaps(unknowns="sample")`: ~70 bytes per flagged
   sample, on the process that holds it (its share of the PCG vectors);
   ~70 bytes per run with `"offset"` (the same cost for isolated flags).
-  `"act"` has ~70 bytes per Legendre coefficient and 32 bytes per run with
+  `Polynomial` has ~70 bytes per Legendre coefficient and 32 bytes per run with
   more than one coefficient; the basis is evaluated without stored columns.
   High orders use discrete orthonormal polynomials in the same cut space,
   with three temporary float64 vectors per active gap (24 bytes per gap
   sample per worker), rather than an allocated samples-by-coefficients matrix.
   Constant cuts use the existing offset kernels without run metadata.
-  `GapFill` has no extra PCG unknowns: without padding it stores 8 bytes
+  `Gaps(unknowns=None)` has no extra PCG unknowns: without padding it stores 8 bytes
   per flag (synthetic values) and views of the TOD and flag masks, filling
   one temporary chunk per worker. With padding the filled, padded TOD is
   stored as for the other methods. Split gaps have no unknowns.
-  Conditional filling (`GapFill.mode`) adds one temporary solve per chunk or
+  The conditional fills add one temporary solve per chunk or
   common-mode group: a few gap-sized CG vectors and full-FFT work arrays.
   The default sine preconditioner adds one gap-sized vector of diagonal
   scales and inverse spectra for distinct long-gap lengths per detector
   (at most another gap-sized vector). Its setup and application use no dense
-  gap matrices. Use `GapFill(preconditioner=None)` for cost comparisons.
+  gap matrices. Use `Gaps(fill_preconditioner=None)` for cost comparisons.
   All detectors of a common-mode group are processed together. It is not
   guaranteed faster than exact marginalization; long gaps can slow this
-  inner solve too. No gap unknowns persist in the map PCG.
+  inner solve too. With `unknowns=None`, no gap unknowns persist in the map PCG.
 - Prior means are kept only for template amplitudes during PCG. A full
   shift vector is allocated only for nonzero means, collectively with MPI,
   and released before PCG starts. This saves one float64 vector of the

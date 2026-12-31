@@ -32,7 +32,7 @@ def test_chunk_workers_repeat_with_different_completion_order(monkeypatch, priva
     templates = rng.normal(size=(nc, ns, 2))
     monkeypatch.setattr(kernels, "_PRIVATE_MAPS_BYTES", 4e9 if private else 0)
     g = GLS(pix, None, np.ones((nc, ns // 2 + 1)), nthreads=nthreads,
-            flag_method="act", flag_sampling_rate_hz=10., act_ncoeff=19,
+            polynomials=[[(20, 40, 19)]] * nc,
             templates=[(k, templates[k, :, 0], 0) for k in range(nc)],
             shared_templates=[(k, templates[k, :, 1], 0) for k in range(nc)])
     v = rng.normal(size=g._nsky + g.nflag + g.namp + g._nsh_loc)
@@ -59,6 +59,37 @@ def test_chunk_workers_repeat_with_different_completion_order(monkeypatch, priva
         barrier = threading.Barrier(nthreads)
         repeated = g._apply(**kw)
         np.testing.assert_array_equal(repeated, ref)
+
+
+@pytest.mark.parametrize("order", [0, 2])
+def test_samples_shared_by_threads(monkeypatch, order):
+    """Without private accumulators (over their budgets) the threads share the
+    samples of each chunk by pixels: the coverage and P^T are those of one
+    thread bit by bit, with flagged samples and samples without unknowns."""
+    import pysanepic.gls as kernels
+    from pysanepic import GLS
+    from pysanepic.gls import NO_UNKNOWNS
+
+    rng = np.random.default_rng(17)
+    nc, ns, npix = 5, 70_000, 500  # chunks long enough for a sort in parallel
+    pix = (npix * rng.random((nc, ns)) ** 3).astype(np.int32)  # uneven hits
+    pix[:, 1000:1500] = -1 - np.arange(500)
+    pix[:, 30_000:30_100] = NO_UNKNOWNS
+    psi = rng.uniform(0, np.pi, (nc, ns))
+    offsets = tuple(rng.uniform(-0.5, 0.5, (nc, ns)) for _ in range(2)) if order else None
+    monkeypatch.setattr(kernels, "_PRIVATE_MAPS_BYTES", 0)
+    monkeypatch.setattr(kernels, "_COVERAGE_BYTES", 0)
+    res = []
+    for n in (1, 2, 3):
+        g = GLS(pix, psi, np.ones((nc, ns // 2 + 1)), nthreads=n, offsets=offsets, subpixel_order=order)
+        v = np.random.default_rng(3).normal(size=g._nsky + g.nflag)
+        res.append((g._cov, g._apply(v, exact=True)))
+        assert bool(g._orders) == (n > 1)
+        g._free()
+        assert not g._orders
+    for cov, x in res[1:]:
+        np.testing.assert_array_equal(cov, res[0][0])
+        np.testing.assert_array_equal(x, res[0][1])
 
 
 def test_resolve_nthreads(monkeypatch):

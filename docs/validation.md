@@ -21,13 +21,13 @@ litebird_sim's binner and destriper is in the
 
 ## Conditional-fill solvers and high-order ACT cuts
 
-`test_gapfill.py` checks conditional means and sampled covariances against
+`test_gaps.py` checks conditional means and sampled covariances against
 independent dense Gaussian formulae. Long-gap tests compare preconditioned
 and ordinary CG with the same random RHS, including common modes, odd and
 extended FFT grids, zero DC, and unchanged observed samples. The sine
 preconditioner is checked for symmetry and positive definiteness.
 
-`test_act_flags.py` compares the high-order cut operator and its own-noise
+`test_polynomial_flags.py` compares the high-order cut operator and its own-noise
 diagonal against a dense reference built from the symmetric Hahn difference
 operator. Orthogonality and the transpose are checked up to 127 coefficients
 on 128 samples, with separate tests for the zero-DC constant. The dense GLS

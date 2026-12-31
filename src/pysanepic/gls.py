@@ -28,11 +28,10 @@ import numpy as np
 
 from .node import abort_on_error, node_of
 
-# Pixel label of a sample with no unknown at all: its row of P (and of the
-# templates) is zero, but its TOD is used, unlike a flagged sample. E.g. the
-# padding margins of a chunk whose offsets are fixed (make_maps with
-# GLSParameters.pad_iterations).
-EXCLUDED = np.iinfo(np.int32).min
+# Pixel label of a sample with no unknown at all: its rows of P and of the
+# templates are zero, but its TOD is used as data, e.g. a filled gap
+# (make_maps' Gaps(unknowns=None), or the refills of Gaps.refill_iterations).
+NO_UNKNOWNS = np.iinfo(np.int32).min
 
 
 def resolve_nthreads(nthreads=None):
@@ -176,38 +175,6 @@ def fast_fft_length(n):
     while m % 2:
         m = ducc0.fft.good_size(m + 1, True)
     return m
-
-
-def _validate_act_ncoeff(rule):
-    if rule is not None and not callable(rule):
-        if isinstance(rule, (bool, np.bool_)) or not isinstance(rule, (int, np.integer)) or rule < 1:
-            raise ValueError("act_ncoeff must be None, a positive integer, or a callable (lengths, fs) -> counts")
-
-
-def _act_ncoeff(lengths, fs, rule=None):
-    """Coefficient counts of Naess et al. (2025), Sect. 3.3.3.
-
-    Durations are length / fs; nearest-integer ties round upward. Never use
-    more parameters than samples (a full-rank gap is represented as identity).
-    rule=None retains the ACT thresholds, an integer fixes the count, and
-    a callable takes (lengths array, sampling rate) and returns integer counts.
-    """
-    _validate_act_ncoeff(rule)
-    lengths = np.asarray(lengths, dtype=np.int64)
-    if rule is None:
-        # Cap in floating point before casting, also at tiny sampling rates.
-        with np.errstate(over="ignore"):
-            counts = np.floor(np.minimum(5.5 + lengths / fs / 4.0, lengths)).astype(np.int64)
-        counts = np.select([lengths <= 1, lengths <= 3, lengths <= 6, lengths <= 20], [1, 2, 3, 4], default=counts)
-    elif callable(rule):
-        counts = np.asarray(rule(lengths, float(fs)))
-        if counts.dtype.kind not in "iu" or np.any(counts < 1):
-            raise ValueError("act_ncoeff callable must return positive integer counts")
-        if counts.ndim and counts.shape != lengths.shape:
-            raise ValueError("act_ncoeff callable must return a scalar or one count per gap")
-    else:
-        counts = min(int(rule), int(lengths.max(initial=1)))
-    return np.minimum(counts, lengths).astype(np.int64)
 
 
 @numba.njit(cache=True)
@@ -464,6 +431,45 @@ def _backproject_sel(ip, t, c2, s2, pol, gx, gy, grad, idx, edges, buf, locbuf):
                         buf[p, g + 2] += t[i] * (x * x - _Q2)
                         buf[p, g + 3] += t[i] * x * y
                         buf[p, g + 4] += t[i] * (y * y - _Q2)
+
+
+@numba.njit(parallel=True, cache=True)
+def _backproject_order(ip, t, c2, s2, pol, gx, gy, grad, order, bounds, buf, locbuf):
+    """_backproject with the samples of each thread listed (see _thread_order):
+    thread th adds order[bounds[th] : bounds[th + 1]], the last one the flagged
+    samples. The same sums as _backproject."""
+    nobs = buf.shape[0]
+    g = 3 if pol else 1
+    for th in numba.prange(bounds.size - 1):
+        for i in order[bounds[th] : bounds[th + 1]]:
+            p = ip[i]
+            if p >= nobs:
+                locbuf[p - nobs] += t[i]
+                continue
+            buf[p, 0] += t[i]
+            if pol:
+                buf[p, 1] += t[i] * c2[i]
+                buf[p, 2] += t[i] * s2[i]
+            if grad:
+                x, y = gx[i], gy[i]
+                buf[p, g] += t[i] * x
+                buf[p, g + 1] += t[i] * y
+                if grad > 1:
+                    buf[p, g + 2] += t[i] * (x * x - _Q2)
+                    buf[p, g + 3] += t[i] * x * y
+                    buf[p, g + 4] += t[i] * (y * y - _Q2)
+
+
+def _thread_order(ip, nobs, nt):
+    """(order, bounds) of the samples of a chunk for nt threads: thread th has
+    order[bounds[th] : bounds[th + 1]], about the same number of samples each,
+    in time order in each pixel, with pixels of its own; the flagged samples
+    (p >= nobs) are the last part, after bounds[nt]."""
+    nslab = max(min(32 * nt, nobs), 1)
+    order, starts = _slab_order(ip, nobs, nslab)
+    n = starts[nslab]
+    bounds = starts[np.searchsorted(starts[: nslab + 1], n * np.arange(nt + 1) // nt)]
+    return order, np.append(bounds, order.size)
 
 
 def _sample_blocks(n):
@@ -732,19 +738,69 @@ _project_1, _add_template_1, _add_scaled_1, _add_columns_1, _cos_sin_1, _backpro
 _PRIVATE_MAPS_BYTES = 4e9
 _ROUND_BYTES = 2**29  # a map per node, one thread: the chunks of a set of rounds of P^T (see GLS._round_groups)
 
-# Coverage accumulators are larger than I/Q/U maps (7 float64 columns).
-# Keep at least one, even when a single full-sky accumulator exceeds the budget.
+# Coverage accumulators are larger than I/Q/U maps (7 float64 columns, 37 with
+# the sub-pixel terms of order 2). Above this budget, one for all the threads.
 _COVERAGE_BYTES = 512 * 1024**2
 
 
+_BLOCK = 64  # pixels of a block of _touched_blocks
+
+
+@numba.njit(nogil=True, cache=True)
+def _touched_blocks(ip, nobs, touched):
+    """touched[b] = True for the blocks b of _BLOCK pixels hit by a chunk."""
+    for p in ip:
+        if 0 <= p < nobs:
+            touched[p // _BLOCK] = True
+
+
 @numba.njit(parallel=True, cache=True)
-def _reduce_maps(maps, buf):
-    """buf += sum of the private maps of the chunk workers, which are zeroed."""
-    for p in numba.prange(buf.shape[0]):
+def _reduce_maps(maps, touched, buf):
+    """buf += sum of the private maps of the chunk workers, which are zeroed:
+    only the blocks of pixels each worker has hit (`touched`; one day of
+    scan sees about half of the sky), the others are 0."""
+    for b in numba.prange(touched.shape[1]):
         for w in range(maps.shape[0]):
-            for c in range(buf.shape[1]):
-                buf[p, c] += maps[w, p, c]
-                maps[w, p, c] = 0.0
+            if touched[w, b]:
+                for p in range(b * _BLOCK, min((b + 1) * _BLOCK, buf.shape[0])):
+                    for c in range(buf.shape[1]):
+                        buf[p, c] += maps[w, p, c]
+                        maps[w, p, c] = 0.0
+
+
+@numba.njit(parallel=True, cache=True)
+def _sum_ranks(maps, lo, out):
+    """out[p] = sum over the ranks r of maps[r, lo + p]."""
+    for p in numba.prange(out.shape[0]):
+        for c in range(out.shape[1]):
+            v = 0.0
+            for r in range(maps.shape[0]):
+                v += maps[r, lo + p, c]
+            out[p, c] = v
+
+
+def _aligned_zeros(shape):
+    """np.zeros (float64) starting at a cache line: the I/Q/U, gradient and
+    Hessian of a pixel are 64 bytes, one line instead of two."""
+    n = int(np.prod(shape, dtype=np.int64))
+    x = np.zeros(n + 8)
+    a = (-x.ctypes.data % 64) // 8
+    return x[a : a + n].reshape(shape)
+
+
+@numba.njit(parallel=True, cache=True)
+def _zero(x):
+    """x[:] = 0, x 1D."""
+    for i in numba.prange(x.size):
+        x[i] = 0.0
+
+
+@numba.njit(parallel=True, cache=True)
+def _masked_rows(sums, mask, out):
+    """out (ncomp, n) = sums (n, ncomp) transposed, 0 where not `mask` (ncomp, n)."""
+    for p in numba.prange(sums.shape[0]):
+        for c in range(sums.shape[1]):
+            out[c, p] = sums[p, c] if mask[c, p] else 0.0
 
 
 # PCG vectors: the pixels of this rank, then the unknowns of the flagged samples
@@ -785,6 +841,18 @@ def _mul(out, a, b):
     """out = a b."""
     for i in numba.prange(out.size):
         out[i] = a[i] * b[i]
+
+
+@numba.njit(parallel=True, cache=True)
+def _apply_blocks(M, r, out):
+    """out[:, p] = M[p] r[:, p] for the blocks M (npix, k, k) of the pixels, r and out (k, npix)."""
+    k = M.shape[1]
+    for p in numba.prange(M.shape[0]):
+        for i in range(k):
+            s = 0.0
+            for j in range(k):
+                s += M[p, i, j] * r[j, p]
+            out[i, p] = s
 
 
 @numba.njit(nogil=True, cache=True)
@@ -856,6 +924,26 @@ def _coverage_sel(ip, c2, s2, pol, gx, gy, grad, idx, edges, out, scale):
                     for b in range(max(a, 1), n):
                         out[p, col] += scale * w[a] * w[b]
                         col += 1
+
+
+@numba.njit(parallel=True, cache=True)
+def _coverage_order(ip, c2, s2, pol, gx, gy, grad, order, bounds, out, scale):
+    """_coverage of the samples `order` (see _slab_order), thread th on
+    order[bounds[th] : bounds[th + 1]]: the threads have different pixels, and
+    each pixel its samples in time order, so the sums are those of _coverage."""
+    for th in numba.prange(bounds.size - 1):
+        w = np.empty(8)
+        for i in order[bounds[th] : bounds[th + 1]]:
+            p = ip[i]
+            out[p, 0] += scale
+            n = _weights(i, c2, s2, pol, gx, gy, grad, w)
+            if pol and w[1] * w[1] + w[2] * w[2] > 0.25:
+                out[p, 1] += scale
+            col = 2
+            for a in range(n):
+                for b in range(max(a, 1), n):
+                    out[p, col] += scale * w[a] * w[b]
+                    col += 1
 
 
 def _pixel_order(ip, npix):
@@ -1261,13 +1349,25 @@ class _RankSum:
     """The counterpart of _NodeSum with a full map per rank (full_maps
     "rank"): the ranks add their chunks to their own map (zeroed; `out`
     reused if given), then a reduce-scatter (_scatter_sum) gives each rank
-    its pixels (`local`)."""
+    its pixels (`local`); if `out` is that of this rank in the shared `maps`
+    of the ranks of the node, they are summed there (GLS._node_sum)."""
 
-    def __init__(self, gls, ncols, out=None):
-        self.gls = gls
+    def __init__(self, gls, ncols, out=None, maps=None):
+        self.gls, self.maps = gls, maps
         self.map = np.zeros((gls.nobs, ncols)) if out is None else out
         if out is not None:
-            out[:] = 0.0
+            with numba_threads(gls.nthreads):
+                _zero(out.reshape(-1))
+
+    def ordered(self, k, item, locbuf):
+        """backproject of chunk k at every product of the PCG: the samples of
+        each thread listed once (4 bytes per sample, until GLS._free), instead
+        of every thread reading all the pixels of the chunk."""
+        g = self.gls
+        if k not in g._orders:
+            order, bounds = _thread_order(item[0], g.nobs, numba.get_num_threads())
+            g._orders[k] = order.astype(np.int32), bounds
+        _backproject_order(*item, *g._orders[k], self.map, locbuf)
 
     def backproject(self, items, locbuf):
         """P^T t of the chunks items (ip, t, c2, s2, pol, gx, gy, grad); their
@@ -1285,6 +1385,8 @@ class _RankSum:
 
     def local(self, by_column=False):
         """This rank's pixels (nloc, ncols) of the sums over all the ranks."""
+        if self.maps is not None:
+            return self.gls._node_sum(self.maps)
         return self.gls._scatter_sum(self.map, by_column)
 
 
@@ -1314,16 +1416,17 @@ class GLS:
         Pixel index of each sample, pix < 2^31 (e.g. HEALPix). Maps have
         max(pix) + 1 pixels; pixels without hits are not solved. Used without
         copies if int32 (chunks with flagged samples are copied, see
-        overwrite_pix). pix = EXCLUDED (the int32 minimum) marks samples
-        without unknowns whose TOD is used (zero rows of P, e.g. padding with
-        fixed offsets). Other pix < 0 mark
-        flagged samples: by default their TOD is not used (taken as 0; see
-        use_flagged_tod).
-        Samples of a chunk with the same negative value share an
-        intensity unknown, local to this rank and discarded: one value per
-        sample is the exact GLS without them (marginalization), one per
-        contiguous run fits an offset to it. With flag_method="fill",
-        instead they have no unknowns and their gap-filled TOD is used.
+        overwrite_pix). pix = NO_UNKNOWNS (the int32 minimum) marks samples
+        without unknowns whose TOD is used as data (zero rows of P and of the
+        templates, e.g. filled gaps). Other pix < 0 mark samples with
+        unknowns of their own instead of pixels ("flag unknowns", local to
+        this rank and discarded): samples of a chunk with the same negative
+        value share an intensity unknown, so one value per sample is the
+        exact GLS without them (marginalization) and one per contiguous run
+        fits an offset to its TOD; the runs of `polynomials` have the
+        coefficients of a polynomial instead. The TOD of every sample is
+        used: set it (e.g. to 0) where it should not count, as make_maps
+        does.
     psi : float array(s) like `pix`, or None
         Polarization angle of each sample. None for intensity only.
     weights : float array (nchunk, ns//2+1), or list like `pix`
@@ -1369,10 +1472,10 @@ class GLS:
         "rank". With MPI the map read by P is shared by the ranks of a node
         in every mode.
     flag_preconditioner : "sine" (default) or "diagonal"
-        Preconditioner of the unknowns of the flagged samples (flag_method
-        "marginalize"): for each run of more than 32 samples with one
+        Preconditioner of the flag unknowns (negative `pix`, outside
+        `polynomials`): for each run of more than 32 samples with one
         unknown each, used by no other sample of the chunk, the inverse of its block of N^-1 approximated with the
-        DST-I (the "sine" preconditioner of gapfill; runs of the same length
+        DST-I (the "sine" preconditioner of conditional_gap_fill; runs of the same length
         transformed together; shorter runs keep the diagonal), or the
         inverse diagonal of N^-1 for every unknown. The sine pays when the
         runs are long against the 1/f knee period: in the e2e calibration
@@ -1501,36 +1604,18 @@ class GLS:
     overwrite_pix : bool
         Relabel the flagged samples in the int32 `pix` arrays in place instead
         of copying the chunks that have them (make_maps does, as it owns them).
-    flag_method : "marginalize" (default), "act" or "fill"
-        With "act", each contiguous run of negative pixels is represented by
-        local Legendre coefficients following Naess et al. (2025), Sect.
-        3.3.3, instead of one unknown per sample. Flagged TOD is set to zero,
-        with no random filling; original flagged values are never used.
-        With "fill", negative pixels have no parameters: their rows of P
-        and of the templates are zero. solve()/rhs() retain their TOD, which
-        must already be finite gap-filled data. The normal matrix is the sky
-        block of the extended system, without the marginalization correction
-        (Patanchon et al. 2008, Sect. 3.6). make_maps fills these gaps itself
-        (GLSParameters.flag_method=GapFill(...)).
-    flag_sampling_rate_hz : scalar or one value per chunk
-        Required with flag_method="act" to convert gap lengths to seconds.
-    use_flagged_tod : with flag_method="marginalize", keep the TOD of the
-        samples with flag unknowns instead of taking it as 0 (it must then
-        be finite): with one unknown per run, an offset fitted to the given
-        TOD, e.g. inpainted (make_maps' flag_method "inpaint", SANEPIC -G).
-    act_ncoeff : None, positive int, or callable
-        Override ACT's coefficient count: None keeps the paper's rule, an
-        integer fixes the count per gap (1: offsets), a callable takes the
-        array of gap lengths in samples and the chunk sampling rate in Hz,
-        and returns a positive integer scalar or array of matching shape.
-        Counts are capped at each gap length; degree is count minus one.
-        High orders use discrete orthonormal polynomials spanning the same
-        space, instead of ill-conditioned sampled Legendre columns. Full
-        counts use identity. No dense basis is stored in either case.
+    polynomials : None, or one entry per chunk: None or an int array (r, 3)
+        of runs (start, stop, ncoeff) of samples with negative `pix`, each
+        represented by the ncoeff coefficients of a polynomial (1 <= ncoeff
+        <= stop - start; 1: an offset) instead of their own labels: the
+        compressed cut model of Naess et al. (2025), Sect. 3.3.3. High orders
+        use discrete orthonormal polynomials spanning the same space, instead
+        of ill-conditioned sampled Legendre columns; no dense basis is stored.
+        make_maps passes them for Gaps(unknowns=Polynomial(...)).
     """
 
     @abort_on_error
-    def __init__(self, pix, psi, weights, pol_efficiency=None, min_pol_hits=4, min_pol_rcond=1e-2, preconditioner="block", comm=None, nthreads=None, angle_dtype=np.float32, pol_angles=None, overwrite_pix=False, fft_lengths=None, fft_dtype=np.float64, common_modes=None, coarse=None, templates=None, shared_templates=None, shared_groups=None, template_dtype=np.float32, flag_method="marginalize", flag_sampling_rate_hz=None, act_ncoeff=None, use_flagged_tod=False, prior=None, shared_prior=None, offsets=None, min_grad_hits=8, min_grad_rcond=1e-2, subpixel_order=None, min_hess_hits=20, min_hess_rcond=1e-2, full_maps="rank", flag_preconditioner="sine"):
+    def __init__(self, pix, psi, weights, pol_efficiency=None, min_pol_hits=4, min_pol_rcond=1e-2, preconditioner="block", comm=None, nthreads=None, angle_dtype=np.float32, pol_angles=None, overwrite_pix=False, fft_lengths=None, fft_dtype=np.float64, common_modes=None, coarse=None, templates=None, shared_templates=None, shared_groups=None, template_dtype=np.float32, polynomials=None, prior=None, shared_prior=None, offsets=None, min_grad_hits=8, min_grad_rcond=1e-2, subpixel_order=None, min_hess_hits=20, min_hess_rcond=1e-2, full_maps="rank", flag_preconditioner="sine"):
         self.comm = comm
         if flag_preconditioner not in ("diagonal", "sine"):
             raise ValueError(f"GLS.flag_preconditioner must be 'sine' or 'diagonal', not {flag_preconditioner!r}")
@@ -1539,12 +1624,6 @@ class GLS:
         self.timings = tm = _Timings()  # seconds of the phases of the setup (see _Timings)
         self.pcg_timings = _Timings()  # of the last solve
         self._tm = tm  # where the phases go now (_NodeSum: the setup or the solve)
-        if flag_method not in ("marginalize", "act", "fill"):
-            raise ValueError("GLS.flag_method must be 'marginalize', 'act' or 'fill' (offsets use repeated negative pixel labels)")
-        self._filled_flags = flag_method == "fill"
-        if use_flagged_tod and flag_method != "marginalize":
-            raise ValueError("GLS.use_flagged_tod needs flag_method='marginalize'")
-        self._use_flagged_tod = bool(use_flagged_tod)
         self.nthreads = resolve_nthreads(nthreads)
         self.ip = []
         for p in _chunks(pix):
@@ -1552,15 +1631,8 @@ class GLS:
                 raise ValueError("pixel indices must be < 2^31")
             self.ip.append(np.ascontiguousarray(p, dtype=np.int32))
         self.weights = _chunks(weights)
-        if flag_method != "act" and (act_ncoeff is not None or flag_sampling_rate_hz is not None):
-            raise ValueError("act_ncoeff and flag_sampling_rate_hz require flag_method='act'")
-        if flag_method == "act":
-            _validate_act_ncoeff(act_ncoeff)
-            if flag_sampling_rate_hz is None:
-                raise ValueError("flag_sampling_rate_hz is required for ACT cuts")
-            rates = np.broadcast_to(np.asarray(flag_sampling_rate_hz, dtype=float), (len(self.ip),))
-            if np.any(~np.isfinite(rates)) or np.any(rates <= 0):
-                raise ValueError("flag_sampling_rate_hz must be finite and positive")
+        if polynomials is not None and len(polynomials) != len(self.ip):
+            raise ValueError(f"GLS.polynomials needs one entry per chunk ({len(self.ip)}), not {len(polynomials)}")
         if fft_dtype not in (np.float32, np.float64):
             raise ValueError("fft_dtype must be np.float32 or np.float64")
         self._single = fft_dtype == np.float32
@@ -1570,7 +1642,8 @@ class GLS:
         self._w32 = {}  # weights in float32, by id of the (shared) float64 arrays
         self._fftbuf = {}  # FFT work buffers, reused over chunks and iterations
         self._slots = []  # work buffers of the chunk workers (see _apply_chunks)
-        self._maps = None  # their private P^T maps
+        self._orders = {}  # the samples of each thread in P^T without private maps (_RankSum.ordered)
+        self._maps = self._touched = None  # their private P^T maps, and the pixels hit in each (_touched_blocks)
         self._pool = None
         fl = [p.size for p in self.ip] if fft_lengths is None else np.broadcast_to(fft_lengths, (len(self.ip),)).tolist()
         self._nfft = [int(m) for m in fl]
@@ -1601,38 +1674,44 @@ class GLS:
         sine_runs = []  # (chunk, first unknown, length) of the long runs, flag_preconditioner="sine"
         self._cuts = [np.empty((0, 4), np.int64) for _ in self.ip]
         for k, p in enumerate(self.ip):
-            if self._filled_flags:
-                continue  # negative labels remain excluded, without PCG state
-            neg = (p < 0) & (p != EXCLUDED)  # EXCLUDED: no unknown, not a flag
+            neg = (p < 0) & (p != NO_UNKNOWNS)  # NO_UNKNOWNS: no unknown at all
+            runs = None if polynomials is None or polynomials[k] is None else np.asarray(polynomials[k], np.int64).reshape(-1, 3)
+            if not neg.any():
+                if runs is not None and runs.size:
+                    raise ValueError(f"GLS.polynomials: chunk {k} has runs but no samples with negative pix")
+                continue
+            if not (overwrite_pix and p.flags.writeable):
+                p = p.copy()
+            if runs is not None and runs.size:
+                starts, stops, counts = runs.T
+                lengths = stops - starts
+                if (np.any(starts < 0) or np.any(stops > p.size) or np.any(lengths < 1) or np.any(starts[1:] < stops[:-1])
+                        or np.any(counts < 1) or np.any(counts > lengths)):
+                    raise ValueError(f"GLS.polynomials: chunk {k} needs ordered, disjoint runs within the chunk with "
+                                     "1 <= ncoeff <= stop - start")
+                inside = np.zeros(p.size, bool)
+                for a, b in zip(starts, stops):
+                    inside[a:b] = True
+                if not np.all(neg[inside]):
+                    raise ValueError(f"GLS.polynomials: the runs of chunk {k} must have negative pix (not NO_UNKNOWNS)")
+                neg &= ~inside
+                first = self.nflag + np.cumsum(counts) - counts
+                poly = counts > 1
+                self._cuts[k] = np.column_stack([starts[poly], stops[poly], first[poly], counts[poly]])
+                self.nflag += int(counts.sum())
+                if self.nobs + self.nflag >= 2**31:
+                    raise ValueError("too many pixels and flagged samples on this rank for int32 labels")
+                # Constant runs use the offset kernels, with no run metadata;
+                # higher orders have zero sky rows and their coefficients C.
+                p[inside] = np.repeat(np.where(poly, -1, self.nobs + first), lengths)
             flagged = np.flatnonzero(neg)
             if flagged.size:
-                if not (overwrite_pix and p.flags.writeable):
-                    p = p.copy()
-                if flag_method == "act":
-                    edges = np.flatnonzero(np.diff(np.r_[False, neg, False].astype(np.int8)))
-                    starts, stops = edges[::2], edges[1::2]
-                    lengths = stops - starts
-                    counts = _act_ncoeff(lengths, rates[k], act_ncoeff)
-                    first = self.nflag + np.cumsum(counts) - counts
-                    poly = counts > 1
-                    self._cuts[k] = np.column_stack([starts[poly], stops[poly], first[poly], counts[poly]])
-                    # Chunk workers write C^T f in place: coefficient ranges must not overlap
-                    own = slice(self.nflag, self.nflag + int(counts.sum()))
-                    if np.any(first < own.start) or np.any(first + counts > own.stop):
-                        raise RuntimeError("ACT cut coefficients outside the range of their chunk")
-                    self.nflag = own.stop
-                    if self.nobs + self.nflag >= 2**31:
-                        raise ValueError("too many pixels and flagged samples on this rank for int32 labels")
-                    # Constant cuts use the existing offset kernels, with no
-                    # run metadata. Higher orders have zero sky rows and C.
-                    p[flagged] = np.repeat(np.where(poly, -1, self.nobs + first), lengths)
-                else:
-                    labels, unknown = np.unique(p[flagged], return_inverse=True)
-                    if flag_preconditioner == "sine":
-                        sine_runs.extend((k, self.nflag + lo, n) for lo, n in _unknown_runs(flagged, unknown))
-                    p[flagged] = self.nobs + self.nflag + unknown
-                    self.nflag += labels.size
-                self.ip[k] = p
+                labels, unknown = np.unique(p[flagged], return_inverse=True)
+                if flag_preconditioner == "sine":
+                    sine_runs.extend((k, self.nflag + lo, n) for lo, n in _unknown_runs(flagged, unknown))
+                p[flagged] = self.nobs + self.nflag + unknown
+                self.nflag += labels.size
+            self.ip[k] = p
         if self.nobs + self.nflag >= 2**31:
             raise ValueError("too many pixels and flagged samples on this rank for int32 labels")
         self._root = comm is None or comm.rank == 0
@@ -1749,11 +1828,15 @@ class GLS:
         del blocks
 
     def _choose_full_maps(self, full_maps):
-        """(maps per node, description) for GLS.full_maps (collective with MPI)."""
+        """(maps per node, description) for GLS.full_maps (collective with MPI);
+        sets _shared_maps: the maps of the ranks are in shared memory (_node_sum),
+        on every node if one has several ranks."""
+        self._shared_maps = False
         if self.comm is None:
             return False, "rank (no MPI)"
         several = max(self.comm.allgather(self._node.comm.size)) > 1  # else nothing to share
         node = several and full_maps == "node"
+        self._shared_maps = several and not node
         return node, f"{'node' if node else 'rank'} ({full_maps}{'' if several else ', one rank per node'})"
 
     @abort_on_error
@@ -1935,10 +2018,13 @@ class GLS:
         """The coverage (nobs, _ncov) of this rank's chunks (see _coverage), each
         chunk k counted scale[k] times (None: once): the chunks in parallel,
         worker j on chunks j, j + nw, ... into its own array, summed in place
-        in a fixed order. At most 8 workers, limited by _COVERAGE_BYTES (8
-        _ncov bytes per pixel each, at least one array)."""
-        max_workers = max(1, _COVERAGE_BYTES // max(8 * self._ncov * self.nobs, 1))
-        nw = min(self.nthreads, len(self.ip), 8, max_workers)
+        in a fixed order. At most 8 workers; if their arrays (8 _ncov bytes
+        per pixel each) are more than _COVERAGE_BYTES, one array and one
+        chunk at a time instead, its samples grouped by pixels and shared by
+        the threads (nside 512 with subpixel_order 2: 0.9 GB per array)."""
+        nw = min(self.nthreads, len(self.ip), 8)
+        if nw * 8 * self._ncov * self.nobs > _COVERAGE_BYTES and self.nthreads > 1:
+            return self._ordered_coverage(scale)
         # Separate allocations: returning covs[0] must not retain the others.
         covs = [np.zeros((self.nobs, self._ncov)) for _ in range(max(nw, 1))]
         dtype = self._c2.dtype if self.pol else np.float32
@@ -1957,6 +2043,19 @@ class GLS:
         for cov in covs[1:]:
             covs[0] += cov
         return covs[0]
+
+    def _ordered_coverage(self, scale):
+        """_chunk_coverage with one array, the same for any number of threads:
+        the samples of each chunk shared by the threads by pixels (_thread_order)."""
+        out = np.zeros((self.nobs, self._ncov))
+        nt = min(self.nthreads, numba.config.NUMBA_NUM_THREADS)
+        with numba_threads(self.nthreads):
+            for k, ip in enumerate(self.ip):
+                _, c2, s2 = self._pol_arrays(k)
+                order, bounds = _thread_order(ip, self.nobs, nt)
+                _coverage_order(ip, c2, s2, self.pol, *self._grad_arrays(k), order, bounds[:-1], out,
+                                1.0 if scale is None else float(scale[k]))
+        return out
 
     def _workers(self, nw):
         """The thread pool of the chunk workers, with at least `nw` threads."""
@@ -2041,14 +2140,18 @@ class GLS:
         angle-coverage matrix, for I and the gradient the spread of the
         offsets; `scaled`: of the block scaled to a unit diagonal."""
         rcond = np.zeros(self.nloc)
-        M = self._white(cov, seen)[:, comps][:, :, comps]
+        M = np.empty((np.count_nonzero(seen), len(comps), len(comps)))
+        for a, i in enumerate(comps):  # as _white, of these components only
+            for b, j in enumerate(comps[a:], a):
+                t = i * self.ncomp - i * (i - 1) // 2 + j - i  # in the upper triangle
+                M[:, a, b] = M[:, b, a] = cov[seen, t + 1 if t else 0]
         if scaled:
             d = np.sqrt(np.einsum("nii->ni", M))
             with np.errstate(divide="ignore", invalid="ignore"):
                 M = np.nan_to_num(M / d[:, :, None] / d[:, None, :])
         out = np.empty(len(M))
         with numba_threads(self.nthreads):
-            _sym_rcond(np.ascontiguousarray(M), out)
+            _sym_rcond(M, out)
         rcond[seen] = out
         return rcond
 
@@ -2077,10 +2180,13 @@ class GLS:
         self.precond[bad] = np.eye(self.ncomp) / d[bad][:, None, :]
         self.precond *= self.mask.T[:, :, None] & self.mask.T[:, None, :]
 
-    def _apply_precond(self, r):
+    def _apply_precond(self, r, out):
+        """out = the inverse blocks of the pixels times r, both (ncomp, nloc)."""
         if self.precond.ndim == 2:
-            return self.precond * r
-        return np.einsum("pij,jp->ip", self.precond, r)
+            np.multiply(self.precond, r, out=out)
+            return
+        with numba_threads(self.nthreads):
+            _apply_blocks(self.precond, r, out)
 
     def _scatter_sum(self, full, by_column=False):
         """Sum a full (nobs, k) array over ranks; return this rank's pixels (nloc, k).
@@ -2099,12 +2205,35 @@ class GLS:
             out[:, j] = col
         return out
 
-    def _sums(self, ncols, nunits, out=None):
+    def _node_sum(self, maps):
+        """This rank's pixels (nloc, k) of the sums over all the ranks of their
+        maps, `maps` (ranks of the node, nobs, k) in shared memory: each rank
+        sums a part of the pixels with its threads (its own pixels, on one
+        node), then the leaders exchange the sums of the nodes. In the order
+        of the ranks. Collective."""
+        node = self._node
+        node.barrier()  # the maps are complete
+        with numba_threads(self.nthreads):
+            if self._pcomm.size == node.comm.size:
+                out = np.empty((self.nloc, maps.shape[2]))
+                _sum_ranks(maps, self.lo, out)
+                node.barrier()  # the ranks may zero their maps
+                return out
+            total = node.work("sum", self.nobs * maps.shape[2]).reshape(self.nobs, maps.shape[2])
+            lo, hi = node.part(self.nobs)
+            _sum_ranks(maps, lo, total[lo:hi])
+        node.reduce(total, self._layout)
+        a = self.lo - self._layout.lo
+        out = total[a : a + self.nloc].copy()
+        node.barrier()
+        return out
+
+    def _sums(self, ncols, nunits, out=None, maps=None):
         """An accumulator of per-pixel sums over the ranks, ncols columns: a
         _NodeSum (one map per node, nunits sets of rounds on this rank) or a
-        _RankSum (a map per rank, `out` reused if given), by full_maps.
+        _RankSum (a map per rank, `out` reused if given, see there for `maps`), by full_maps.
         Collective with a map per node."""
-        return _NodeSum(self, ncols, nunits) if self._node_maps else _RankSum(self, ncols, out)
+        return _NodeSum(self, ncols, nunits) if self._node_maps else _RankSum(self, ncols, out, maps)
 
     def _coverage_local(self, scale=None):
         """The coverage of this rank's pixels (nloc, _ncov), summed over the
@@ -2279,17 +2408,27 @@ class GLS:
         ducc0.fft.c2r(f, lastsize=m, forward=False, inorm=2, out=out, nthreads=nthreads)
         return out[:n]
 
-    def _apply(self, v=None, tod=None, exact=False, prior=True):
+    def _apply(self, v=None, tod=None, exact=False, prior=True, out=None):
         """P^T N^-1 P v (+ the precisions of the priors times v, unless not
         `prior`) or P^T N^-1 tod (without the priors), one chunk at a time. v and the result
         are flat PCG vectors: this rank's pixels (ncomp, nloc) raveled, then the
         unknowns of its flagged samples. FFTs in float32 only for P^T N^-1 P v
-        with fft_dtype=np.float32 and not `exact`."""
+        with fft_dtype=np.float32 and not `exact`. The result is `out` if given
+        (a PCG vector, not v)."""
         single = self._single and v is not None and not exact
-        if self._locbuf is None:
-            # the map for P^T (one per node: below; the search direction for P: _set_full)
-            self._buf = None if self._node_maps else np.empty((self.nobs, self.ncomp))
-            self._locbuf = np.empty(self.nflag + self.namp)
+        a = self._nsky + self.nflag + self.namp
+        out = np.empty(a + self._nsh_loc) if out is None else out
+        self._locbuf = out[self._nsky : a]  # the unknowns of this rank, summed in place
+        # the map for P^T (one per node: below; the search direction for P: _set_full)
+        maps = None
+        if self._node_maps:
+            self._buf = None
+        elif self._shared_maps:  # fetched at each product, as in _set_full
+            n = self._node.comm.size
+            maps = self._node.work("ranks", n * self.nobs * self.ncomp).reshape(n, self.nobs, self.ncomp)
+            self._buf = maps[self._node.comm.rank]
+        elif self._buf is None:
+            self._buf = _aligned_zeros((self.nobs, self.ncomp))
         loc = self._locbuf[:0]
         tm = self._tm
         if v is not None:
@@ -2302,9 +2441,10 @@ class GLS:
         free = [k for k in range(len(self.ip)) if not self._grouped[k]]
         groups = self._round_groups(free)
         # with a map per node: one set of rounds per group, and per chunk with common modes
-        buf = self._sums(self.ncomp, len(groups) + sum(len(c) for c, _, _ in self._groups), out=self._buf)
-        self._locbuf[:] = 0.0
+        buf = self._sums(self.ncomp, len(groups) + sum(len(c) for c, _, _ in self._groups), out=self._buf, maps=maps)
         self._shbuf = np.zeros(self.nshared)
+        with numba_threads(self.nthreads):
+            _zero(self._locbuf)
         with numba_threads(self.nthreads), tm.phase("chunks (P, N^-1, templates, P^T)"):
             if min(self.nthreads, len(free)) > 1:
                 self._apply_chunks(free, v, tod, loc, single, buf)
@@ -2329,7 +2469,10 @@ class GLS:
         if v is not None and prior:  # precision * v
             self._locbuf[self.nflag :] += self._prior[0] * loc[self.nflag : self.nflag + self.namp]
             sh = sh + self._shprior[0] * self._shv
-        return np.concatenate([(sums.T * self.mask).ravel(), self._locbuf, self._project_shared(sh)[: self._nsh_loc]])
+        with numba_threads(self.nthreads):
+            _masked_rows(sums, self.mask, out[: self._nsky].reshape(self.ncomp, self.nloc))
+        out[a:] = self._project_shared(sh)[: self._nsh_loc]
+        return out
 
     def _set_full(self, loc):
         """The search direction (nobs, ncomp) for P in self._full, from the pixels
@@ -2338,7 +2481,7 @@ class GLS:
         communicator may have enlarged it)."""
         if self._node is None:
             if self._full is None:
-                self._full = np.empty((self.nobs, self.ncomp))
+                self._full = _aligned_zeros((self.nobs, self.ncomp))
             self._full[:] = loc
             return
         node = self._node
@@ -2357,7 +2500,7 @@ class GLS:
         float32). P^T goes into a private map per worker if all of them fit in
         _PRIVATE_MAPS_BYTES (nside 512: 75 MB each), summed at the end;
         otherwise, in batches of one chunk per worker, all the threads add
-        P^T of each chunk to the map by pixel ranges, as without workers.
+        P^T of each chunk to the map, each on its own pixels.
         The unknowns of flagged samples belong to one chunk each: the workers
         add to them in place, without private copies (they can be ~20% of
         the samples, e.g. a Galactic mask during the calibration).
@@ -2388,7 +2531,11 @@ class GLS:
             slot["nfft"] = max(self._nfft[k] for k in batch)
         slots = self._slots[:nw]
         if private and (self._maps is None or self._maps.shape[0] < nw):
-            self._maps = np.zeros((nw, *buf.map.shape))  # zeroed again by _reduce_maps
+            self._maps = _aligned_zeros((nw, *buf.map.shape))  # zeroed again by _reduce_maps
+            self._touched = np.zeros((nw, -(-self.nobs // _BLOCK)), bool)
+            for j, batch in enumerate(batches):  # the batches are the same at every product
+                for k in batch:
+                    _touched_blocks(self.ip[k], self.nobs, self._touched[j])
         flag = self._locbuf[: self.nflag]  # disjoint labels for each chunk
         for j, slot in enumerate(slots):
             slot["times"] = {}
@@ -2429,11 +2576,15 @@ class GLS:
                     work((k, slots[j]))
 
             list(pool.map(work_batch, range(nw)))
-            _reduce_maps(self._maps[:nw], buf.map)
+            _reduce_maps(self._maps, self._touched, buf.map)
         else:
             for i in range(0, len(ks), nw):  # the groups of _round_groups: one set of rounds each
                 batch = ks[i : i + nw]
                 done = list(pool.map(work, zip(batch, slots)))
+                if isinstance(buf, _RankSum):
+                    for k, (pol, c2, s2, f) in zip(batch, done):
+                        buf.ordered(k, (self.ip[k], f, c2, s2, pol, *self._grad_arrays(k)), self._locbuf)
+                    continue
                 self._pt_group(buf, [(k, f, c2, s2, pol) for k, (pol, c2, s2, f) in zip(batch, done)], self._locbuf)
         for slot in slots:
             self._locbuf[self.nflag :] += slot["loc"]
@@ -2443,15 +2594,14 @@ class GLS:
                 self._tm[f"of which workers (thread-s): {name}"] = self._tm.get(f"of which workers (thread-s): {name}", 0.0) + dt
 
     def _chunk_tod(self, k, v, tod, loc, c2, s2, pol, slot=None):
-        """P v, or chunk TOD (marginalized flags set to 0, gap fills kept);
-        with a chunk worker's `slot`, in its buffer and single-threaded."""
+        """P v, or the chunk TOD (every sample used); with a chunk worker's
+        `slot`, in its buffer and single-threaded."""
         ip = self.ip[k]
         if v is None:
             t = np.asarray(tod[k], dtype=float)
-            if self._filled_flags and not np.all(np.isfinite(t[(ip < 0) & (ip != EXCLUDED)])):
-                raise ValueError("flag_method='fill' needs finite gap-filled TOD at flagged samples; make_maps fills it (GapFill)")
-            if self.nflag and not self._use_flagged_tod:  # the TOD of flagged samples is not used (it may be NaN)
-                t = np.where(((ip < 0) & (ip != EXCLUDED)) | (ip >= self.nobs), 0.0, t)
+            if not np.isfinite(t).all():
+                raise ValueError(f"the TOD of chunk {k} is not finite: every sample is used (set flagged samples, "
+                                 "e.g. to 0)")
             return t
         t = np.empty(ip.size) if slot is None else slot["t"][: ip.size]
         (_project if slot is None else _project_1)(ip, self._full, c2, s2, pol, *self._grad_arrays(k), loc, t)
@@ -2504,7 +2654,7 @@ class GLS:
         samples (one unknown per sample, contiguous unknowns), the inverse of
         its diagonal block of N^-1 approximated as S diag(1 / w(f_j)) S, S the
         orthonormal DST-I of length N = length and f_j = j / (2 (N + 1)) (as
-        gapfill._gap_preconditioner). Runs of the same N are transformed
+        gaps._gap_preconditioner). Runs of the same N are transformed
         together; zero padding them to a fast DST-I length (by ~1%) was 5x
         faster but saved 2 PCG iterations instead of 14 (jobs 23496699, 23466601).
         Returns groups (one per thread) of buckets (N, first unknowns,
@@ -2515,7 +2665,9 @@ class GLS:
             key = id(w), m, n
             if key not in cache:
                 w = np.asarray(w, dtype=float)
-                spectrum = np.interp(np.arange(1, n + 1) * (m / (2.0 * (n + 1))), np.arange(w.size), w)
+                f = np.arange(1, n + 1) * (m / (2.0 * (n + 1)))  # np.interp on the grid 0, 1, ..., without reading all of w
+                i = np.minimum(f.astype(np.int64), w.size - 2)
+                spectrum = w[i] + (w[i + 1] - w[i]) * (f - i)
                 cache[key] = (1.0 / spectrum).astype(np.float32) if np.all(spectrum > 0) else None
             if cache[key] is not None:  # else the diagonal of _locprec
                 buckets.setdefault(n, []).append((a, cache[key]))
@@ -2536,12 +2688,14 @@ class GLS:
 
         def work(group):
             for n, first, inv in group:
-                idx = first[:, None] + np.arange(n)
-                buf = r[idx]
+                buf = np.empty((len(first), n))
+                for i, a in enumerate(first):
+                    buf[i] = r[a : a + n]
                 ducc0.fft.dst(buf, type=1, axes=(1,), inorm=1, out=buf, nthreads=1)
                 buf *= inv
                 ducc0.fft.dst(buf, type=1, axes=(1,), inorm=1, out=buf, nthreads=1)
-                z[idx] = buf
+                for i, a in enumerate(first):
+                    z[a : a + n] = buf[i]
 
         if len(self._sine) == 1:
             work(self._sine[0])
@@ -2549,11 +2703,11 @@ class GLS:
             with ThreadPoolExecutor(len(self._sine), thread_name_prefix="pysanepic-sine") as pool:
                 list(pool.map(work, self._sine))
 
-    def _precond_flat(self, r):
+    def _precond_flat(self, r, out=None):
+        """M^-1 r (a PCG vector), into `out` if given."""
         with self._tm.phase("preconditioner"):
-            sky = self._apply_precond(r[: self._nsky].reshape(self.ncomp, self.nloc))
-            z = np.empty_like(r)
-            z[: self._nsky] = sky.ravel()
+            z = np.empty_like(r) if out is None else out
+            self._apply_precond(r[: self._nsky].reshape(self.ncomp, self.nloc), z[: self._nsky].reshape(self.ncomp, self.nloc))
             _mul(z[self._nsky :], r[self._nsky :], self._locprec)
             if self._sine is not None:
                 self._apply_sine(r[self._nsky : self._nsky + self.nflag], z[self._nsky : self._nsky + self.nflag])
@@ -2583,17 +2737,17 @@ class GLS:
         return self._apply(tod=_chunks(tod)).reshape(self.ncomp, self.nloc)
 
     @abort_on_error
-    def solve(self, tod, x0=None, tol=1e-15, maxiter=2000, recompute_every=10, verbose=False, flags0=None, reduce=0.0, bb=None):
+    def solve(self, tod, x0=None, tol=1e-15, maxiter=2000, recompute_every=10, verbose=False, flags0=None, rtol=None, bb=None):
         """Run PCG on `tod` (same chunk layout as `pix`).
 
         Stops when norm(r)^2 / norm(b)^2 < tol (same criterion as SANEPIC),
-        or, with reduce > 0, as soon as norm(r)^2 is `reduce` times below its
-        value at the start (SANEPIC -Y; "converged" stays norm(r)^2 /
-        norm(b)^2 <= tol). bb: the norm(b)^2 the residuals are divided by,
-        instead of that of this b (the global iterations of make_maps use
-        that of their first solve, as SANEPIC its var00); info["bb"] is the
-        one used.
-        x0: optional starting map (ncomp, nobs). Returns (map (ncomp, nobs) on
+        or, with rtol, as soon as norm(r)^2 is rtol times its value at the
+        start ("converged" stays norm(r)^2 / norm(b)^2 <= tol). bb: the
+        norm(b)^2 the residuals are divided by, instead of that of this b
+        (the refills of make_maps use that of their first solve); info["bb"]
+        is the one used.
+        x0: optional starting map (ncomp, nobs), or of another number of pixels (the first
+        ones in common are used, the others start at 0). Returns (map (ncomp, nobs) on
         every rank, info dict) with "iterations", "converged", "residuals"
         (norm(r)^2 / norm(b)^2 at each iteration) and "amplitudes" (the
         template amplitudes of this rank, by label; empty without templates),
@@ -2638,11 +2792,13 @@ class GLS:
             del xp  # only the amplitude means are needed during the PCG
         x = np.zeros_like(b)
         if x0 is not None:
-            x[: self._nsky] = (x0[:, self.lo : self.hi] * self.mask).ravel()
+            start = x0[:, self.lo : self.hi]  # fewer pixels than nobs: the others start at 0
+            n = start.shape[1]
+            x[: self._nsky].reshape(self.ncomp, self.nloc)[:, :n] = start * self.mask[:, :n]
         warm = flags0 is not None and self.nflag > 0  # local: _pcg makes start collective
         if warm:
             x[self._nsky : self._nsky + self.nflag] = flags0
-        x, it, history, bb = self._pcg(b, x, x0 is not None or warm, tol, maxiter, recompute_every, verbose, reduce, bb)
+        x, it, history, bb = self._pcg(b, x, x0 is not None or warm, tol, maxiter, recompute_every, verbose, rtol, bb)
         x[a0:] += mean
         a0 = self._nsky + self.nflag
         shared = x[len(x) - self._nsh_loc :].copy() if self._root else None
@@ -2686,26 +2842,28 @@ class GLS:
         return cov if self.comm is None else self.comm.bcast(cov)
 
     def _free(self):
-        """Free the work maps and FFT buffers (allocated again when needed)."""
+        """Free the work maps and FFT buffers (allocated again when needed). Collective with MPI."""
         self._full = self._buf = self._locbuf = None
         self._fftbuf = {}
         self._slots = []
-        self._maps = None
+        self._maps = self._touched = None
+        self._orders = {}
+        if self._node is not None:
+            self._node.release("ranks")
 
-    def _pcg(self, b, x, start, tol, maxiter, recompute_every, verbose, reduce=0.0, bb=None):
+    def _pcg(self, b, x, start, tol, maxiter, recompute_every, verbose, rtol=None, bb=None):
         """PCG on A x = b from x (`start`: x is not 0); returns (x, iterations,
         norm(r)^2 / bb at each iteration, bb), bb being norm(b)^2 if not
-        given; with reduce > 0, it also
-        stops when norm(r)^2 is `reduce` times below its start. `start` and `verbose` decide
+        given; with rtol, it also stops when norm(r)^2 is rtol times its start. `start` and `verbose` decide
         collective steps (the first product, the block shares): taken from
         all ranks (any start, the verbose of rank 0)."""
         if self.comm is not None:
             start = self.comm.allreduce(int(bool(start))) > 0
             verbose = self.comm.bcast(verbose)
         with numba_threads(self.nthreads):
-            return self._pcg_loop(b, x, start, tol, maxiter, recompute_every, verbose, reduce, bb)
+            return self._pcg_loop(b, x, start, tol, maxiter, recompute_every, verbose, rtol, bb)
 
-    def _pcg_loop(self, b, x, start, tol, maxiter, recompute_every, verbose, reduce=0.0, bb=None):
+    def _pcg_loop(self, b, x, start, tol, maxiter, recompute_every, verbose, rtol=None, bb=None):
         own = self._dot(b, b)
         if own == 0:  # b = 0: the solution is x = 0
             x[:] = 0.0
@@ -2717,7 +2875,7 @@ class GLS:
         d = z.copy()
         delta = self._dot(r, z)
         history = [self._dot(r, r) / bb]
-        stop = max(tol, history[0] / reduce) if reduce > 0 else tol
+        stop = max(tol, history[0] * rtol) if rtol else tol
         true_residual = True  # r was computed as b - A x in float64
         talk = verbose and (self.comm is None or self.comm.rank == 0)
         alphas, betas = [], []  # diagnostics (verbose): Lanczos estimates of the eigenvalues of M^-1 A
@@ -2726,19 +2884,19 @@ class GLS:
             if talk:
                 print(f"iter    0  |r|^2/|b|^2 = {history[-1]:.3e}  blocks {blocks}", flush=True)
 
-        it = 0
+        it, q = 0, None
         t = time.perf_counter()
         while it < maxiter and history[-1] > stop:
-            q = self._apply(d)
+            q = self._apply(d, out=q)
             alpha = delta / self._dot(d, q)
             alphas.append(alpha)
             _axpy(x, alpha, d)
             true_residual = (it + 1) % recompute_every == 0  # after every recompute_every-th step
             if true_residual:
-                r = b - self._apply(x, exact=True)  # true residual, avoids drift
+                r = b - self._apply(x, exact=True, out=q)  # true residual, avoids drift
             else:
                 _axpy(r, -alpha, q)
-            z = self._precond_flat(r)
+            z = self._precond_flat(r, out=z)
             delta_new = self._dot(r, z)
             betas.append(delta_new / delta)
             _xpby(d, z, delta_new / delta)
@@ -2748,9 +2906,9 @@ class GLS:
             if self._single and history[-1] <= stop and not true_residual:
                 # converged in single precision: check the true residual, and
                 # restart from it if it is not below tol
-                r = b - self._apply(x, exact=True)
+                r = b - self._apply(x, exact=True, out=q)
                 history[-1] = self._dot(r, r) / bb
-                z = self._precond_flat(r)
+                z = self._precond_flat(r, out=z)
                 d = z.copy()
                 delta = self._dot(r, z)
                 if talk:
@@ -2771,7 +2929,7 @@ class GLS:
         in every block) in the maps, the flagged samples, the local and the
         shared amplitudes, as a string (collective)."""
         a, b, c = self._nsky, self._nsky + self.nflag, self._nsky + self.nflag + self.namp
-        parts = np.array([np.dot(r[:a], z[:a]), np.dot(r[a:b], z[a:b]), np.dot(r[b:c], z[b:c]), np.dot(r[c:], z[c:])])
+        parts = np.array([_block_dots(r[i:j], z[i:j], _DOT_BLOCKS).sum() for i, j in ((0, a), (a, b), (b, c), (c, r.size))])
         if self.comm is not None:
             parts = self.comm.allreduce(parts)
         tot = parts.sum()

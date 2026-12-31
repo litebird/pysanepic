@@ -33,10 +33,10 @@
 .. autoclass:: pysanepic.GLSParameters
    :no-members:
 
-.. autoclass:: pysanepic.ACTCuts
+.. autoclass:: pysanepic.Gaps
    :no-members:
 
-.. autoclass:: pysanepic.GapFill
+.. autoclass:: pysanepic.Polynomial
    :no-members:
 
 .. autoclass:: pysanepic.CalibrationParameters
@@ -75,6 +75,8 @@
 ```{eval-rst}
 .. autoclass:: pysanepic.GLS
    :members: solve, shared_covariance, apply_A, rhs, set_templates, binned, full, to_healpix
+
+.. autodata:: pysanepic.NO_UNKNOWNS
 
 .. autofunction:: pysanepic.one_over_f_weights
 .. autofunction:: pysanepic.psd_weights
