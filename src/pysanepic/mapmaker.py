@@ -1230,6 +1230,8 @@ def make_maps(data, nside, coordinates="G", params=None, comm=None, nthreads=Non
         n_cal += 1
         if calibration is not None:
             dg = amplitudes.dg_max if comm is None else max(comm.allgather(amplitudes.dg_max))
+            # small corrections hardly change b: with its norm, the warm start of the next solve costs no product
+            fit.bb = sol.info["bb"] if dg < 1e-2 else None
             if verbose and (comm is None or comm.rank == 0):
                 tol = "" if fit.tol is None else f" (PCG tol {fit.tol:g})"
                 print(f"calibration iteration {n_cal}{tol}: max |dg| = {dg:.3e}")
@@ -1518,6 +1520,7 @@ class _Fit:
     x0: np.ndarray | None = None  # the GLS solution of the previous iteration: the start of the next one
     flags0: np.ndarray | None = None  # its unknowns of the flagged samples (this rank), for the reused GLS
     flagged: list | None = None  # the same by sample (_flag_values), for a new GLS with more flagged samples
+    bb: float | None = None  # norm(b)^2 of the previous solve, for the residuals of the next one of the same GLS (GLS.solve)
     gls: "GLS | None" = None  # the GLS of the fit iterations, reused (same pixels and flags)
     cache: dict | None = None  # with cache_model: DetectorData index -> (sky model TOD, sky template TODs)
     no_gains: tuple | None = None  # the templates and priors of the GLS but the gain templates (covariance_fixed_gains)
@@ -2009,7 +2012,7 @@ def _make_maps(data, nside, coordinates, params, comm, nthreads, verbose, fit=No
     if reuse:
         gls = fit.gls
         gls.timings = _Timings()
-        gls.set_templates(templates, shared, prior, shared_prior)
+        gls.set_templates(templates, shared, prior, shared_prior, reuse_diagonal=True)
     else:
         gls = GLS(
             chunks.pix,
@@ -2039,6 +2042,7 @@ def _make_maps(data, nside, coordinates, params, comm, nthreads, verbose, fit=No
         flags0 = None
     else:  # warm start from the previous calibration iteration: the maps and the flagged samples
         x0, flags0 = (None, None) if fit is None else (fit.x0, fit.flags0) if reuse else _start(fit, gls, npix)
+        bb = fit.bb if reuse else None
     t2 = time.perf_counter()
     # a looser tolerance in the first calibration iterations (CalibrationParameters.tol), not in the final maps
     tol = fit.tol if fit is not None and fit.fit and fit.tol is not None else params.tol

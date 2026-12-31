@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- Fewer products in the PCG, with the same maps within the tolerance: the
+  true residual (float64) is recomputed after 10 iterations, then at intervals
+  that double while the residual of the recursion has not drifted from it,
+  instead of every 10; a warm start with a
+  known norm(b)^2 (the calibration iterations that reuse the GLS, the refills
+  of the gaps) and nonzero prior means cost no product of their own. The
+  calibration iterations that reuse the GLS keep the preconditioner of the
+  template amplitudes (`GLS.set_templates(reuse_diagonal=True)`).
+
 ## 0.7.1 (2026-12-31)
 
 - **Breaking**: `GLSParameters.pol` is replaced by `stokes`, the maps to solve

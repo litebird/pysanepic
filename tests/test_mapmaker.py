@@ -2799,9 +2799,11 @@ if __name__ == "__main__":
     print("ok")
 
 
-def test_solve_products():
+def test_solve_products(monkeypatch):
     """solve from x0=None does no product for the initial residual and recomputes
-    the true residual after every recompute_every-th step, not after the first."""
+    the true residual after recompute_every steps, then at intervals that
+    double without drift, or every recompute_every steps with it."""
+    import pysanepic.gls
     from pysanepic import GLS, one_over_f_weights
 
     rng = np.random.default_rng(3)
@@ -2815,7 +2817,84 @@ def test_solve_products():
     g._apply = lambda *a, **k: calls.append(1) or apply(*a, **k)
     _, info = g.solve(rng.normal(size=(nchunk, ns)), tol=1e-30, maxiter=12, recompute_every=5)
     assert info["iterations"] == 12
-    assert len(calls) == 1 + 12 + 2  # rhs, one per iteration, true residual after steps 5 and 10
+    assert len(calls) == 1 + 12 + 1  # rhs, one per iteration, true residual after step 5 (then 15)
+    calls.clear()
+    monkeypatch.setattr(pysanepic.gls, "_DRIFT", -1.0)  # always drifted
+    g.solve(rng.normal(size=(nchunk, ns)), tol=1e-30, maxiter=12, recompute_every=5)
+    assert len(calls) == 1 + 12 + 2  # after steps 5 and 10
+
+
+@pytest.mark.parametrize("means", [False, True])
+@pytest.mark.parametrize("fft_dtype", [np.float64, np.float32])
+@pytest.mark.parametrize("nthreads", [1, 2])
+def test_warm_start_one_product(monkeypatch, means, fft_dtype, nthreads):
+    """With bb, a warm start (map and flagged samples) costs no product, nor do
+    the means of the priors, and the solution is that of the cold start; the
+    first residual is norm(b - A x0)^2 / bb as without bb."""
+    from pysanepic import GLS
+
+    rng = np.random.default_rng(11)
+    npix, ns, nchunk = 6, 128, 4
+    pix = rng.integers(0, npix, (nchunk, ns))
+    pix[0, 40:80] = -np.arange(1, 41)
+    psi = rng.uniform(0, np.pi, (nchunk, ns))
+    w = np.tile(one_over_f_weights(ns, 10.0, 1.0, 0.5, 1.0, 0.05), (nchunk, 1))
+    local = [(k, rng.normal(size=ns), np.arange(ns) // 64 + 2 * k) for k in range(nchunk)]
+    shared = [(k, rng.normal(size=ns), k % 2) for k in range(nchunk)]
+    kw = {}
+    if means:
+        kw = dict(prior=(np.full(2 * nchunk, 3.0), rng.normal(size=2 * nchunk)), shared_prior=(np.ones(2), rng.normal(size=2)),
+                  shared_groups=[[0, 1]])
+    g = GLS(pix, psi, w, min_pol_rcond=0.0, angle_dtype=np.float64, templates=local, shared_templates=shared,
+            template_dtype=np.float64, fft_dtype=fft_dtype, nthreads=nthreads, **kw)
+    tod = rng.normal(size=(nchunk, ns))
+    m, cold = g.solve(tod, tol=1e-22)
+    x0, flags0 = m + 0.1 * rng.normal(size=m.shape), cold["flags"] + 0.1 * rng.normal(size=g.nflag)
+    plain, a = g.solve(tod, x0=x0, flags0=flags0, tol=1e-22)
+    calls, apply = [], GLS._apply
+    monkeypatch.setattr(GLS, "_apply", lambda self, *a, **k: calls.append(1) or apply(self, *a, **k))
+    warm, b = g.solve(tod, x0=x0, flags0=flags0, tol=1e-22, bb=cold["bb"])
+    assert abs(b["residuals"][0] / a["residuals"][0] - 1) < 1e-8 and b["bb"] == cold["bb"]
+    for x, i in ((plain, a), (warm, b)):
+        assert i["converged"] and np.abs(x - m).max() < 1e-9
+        for key in ("flags", "amplitudes", "shared_amplitudes"):
+            assert np.abs(i[key] - cold[key]).max() < 1e-9
+    calls.clear()
+    assert g.solve(tod, x0=x0, flags0=flags0, maxiter=0, bb=cold["bb"])[1]["iterations"] == 0 and len(calls) == 1
+
+
+def test_reuse_diagonal(monkeypatch):
+    """set_templates(reuse_diagonal=True) keeps the preconditioner of the
+    amplitudes and the solution is the same; it is computed again if some
+    amplitudes had none (templates that were 0) or their number changed."""
+    from pysanepic import GLS
+
+    rng = np.random.default_rng(12)
+    npix, ns, nchunk = 6, 128, 4
+    pix, psi = rng.integers(0, npix, (nchunk, ns)), rng.uniform(0, np.pi, (nchunk, ns))
+    w = np.tile(one_over_f_weights(ns, 10.0, 1.0, 0.5, 1.0, 0.05), (nchunk, 1))
+    values = rng.normal(size=(nchunk, ns))
+    templates = lambda v, n: [(k, v[k], k % n) for k in range(nchunk)]
+    g = GLS(pix, psi, w, min_pol_rcond=0.0, templates=templates(values, 4))
+    tod = rng.normal(size=(nchunk, ns))
+    calls, diag = [], GLS._template_diag
+    monkeypatch.setattr(GLS, "_template_diag", lambda self, *a: calls.append(1) or diag(self, *a))
+    new = values * 1.01 + 0.01 * rng.normal(size=values.shape)
+    g.set_templates(templates(new, 4), reuse_diagonal=True)
+    assert not calls
+    m, info = g.solve(tod, tol=1e-24)
+    g.set_templates(templates(new, 4))
+    assert len(calls) == 2
+    ref, iref = g.solve(tod, tol=1e-24)
+    assert np.abs(m - ref).max() < 1e-9 and np.abs(info["amplitudes"] - iref["amplitudes"]).max() < 1e-9
+    g.set_templates(templates(new, 2), reuse_diagonal=True)  # another number of amplitudes
+    assert len(calls) == 4
+    values[0] = 0
+    g.set_templates(templates(values, 4))
+    calls.clear()
+    g.set_templates(templates(new, 4), reuse_diagonal=True)  # the first one had no preconditioner
+    assert len(calls) == 2
+    assert np.abs(g.solve(tod, tol=1e-24)[1]["amplitudes"] - iref["amplitudes"]).max() < 1e-9
 
 
 def test_template_diag_dense():
