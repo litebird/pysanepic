@@ -1,4 +1,4 @@
-__version__ = "0.7.0"
+__version__ = "0.7.1"
 
 from .gls import GLS, NO_UNKNOWNS, fast_fft_length, one_over_f_weights, psd_weights, resolve_nthreads, two_angle
 from .gaps import Gaps, Polynomial, conditional_gap_fill
