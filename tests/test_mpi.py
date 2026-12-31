@@ -6,6 +6,7 @@ Run with: mpirun -n 4 python tests/test_mpi.py  (under pytest it runs on 1 rank)
 import dataclasses
 import tempfile
 
+import healpy as hp
 import numpy as np
 import pytest
 from builders import random_sky
@@ -158,6 +159,36 @@ def test_calibration_mpi():
         for r in range(comm.size):
             for g, g0 in zip(gains[r], ref[r :: comm.size]):
                 assert np.abs(g - g0).max() < 1e-9
+
+
+def test_calibration_ecm_mpi():
+    """CalibrationParameters(method="ecm") with the detectors split across ranks (one rank without data):
+    the serial gains and maps (the lambda step sums over all the ranks). Without flagged samples: with
+    unknowns "offset" and margins, this case has several solutions of the GLS (already on main without
+    calibration), which serial and MPI runs reach differently."""
+    from pysanepic import CalibrationParameters, Gaps, GLSParameters, make_maps
+    from test_mapmaker import _ecm_data
+
+    comm = MPI.COMM_WORLD
+    nside = 16
+    data, _ = _ecm_data(nside, 60_000, 10.0, [1.01, 0.99, 1.005, 0.995])
+    data = [dataclasses.replace(d, flags=None, tod=np.where(d.flags, d.tod - 1e5, d.tod)) for d in data[:3]]  # with 4 ranks, one has no data
+    gaps = Gaps(margin_fill="conditional_mean", refill_iterations=6)
+    kw = dict(coordinates="E", calibration=CalibrationParameters(method="ecm", gain_period_s=np.inf),
+              params=GLSParameters(chunk_s=1200.0, pad_s=300.0, gaps=gaps, tol=1e-20, min_pol_rcond=0.0))
+    res = make_maps(data[comm.rank :: comm.size], nside, comm=comm, **kw)
+    gains = comm.gather(res.gains)
+    if comm.rank == 0:
+        ref = make_maps(data, nside, **kw)
+        assert res.calibration_iterations == ref.calibration_iterations == 7
+        for r in range(comm.size):
+            for g, g0 in zip(gains[r], ref.gains[r :: comm.size]):
+                assert np.abs(g - g0).max() < 1e-9, (g, g0)
+        seen = ref.maps != hp.UNSEEN
+        assert np.array_equal(res.maps != hp.UNSEEN, seen)
+        diff = np.abs(res.maps[seen] - ref.maps[seen]).max() / np.abs(ref.maps[seen]).max()
+        assert diff < 1e-5, diff  # 2e-6: the rounding of the gains over the refills, as test_calibration_mpi
+        print(f"ecm MPI {comm.size} ranks: gains {[float(g[0]) for g in ref.gains]}, max rel diff of the maps {diff:.1e}")
 
 
 def test_bandpass_mpi():
@@ -615,6 +646,7 @@ if __name__ == "__main__":
     test_detector_groups_mpi()
     test_estimate_common_modes_mpi()
     test_calibration_mpi()
+    test_calibration_ecm_mpi()
     test_bandpass_mpi()
     test_tod_templates_mpi()
     test_priors_mpi()

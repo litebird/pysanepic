@@ -772,6 +772,111 @@ def test_calibration_noiseless():
         make_maps(data, nside, calibration=CalibrationParameters(mask=band[:10]))
 
 
+def _ecm_data(nside, n, fs, gains):
+    """four_detectors with constant gains, the solar dipole in the sky (pixelized, so that it is a map) and
+    the orbital dipole (turning once over the data) in DetectorData.dipole, with flagged runs:
+    (data, true maps: sky + solar dipole)."""
+    rng = np.random.default_rng(5)
+    sky = random_sky(rng, nside)
+    solar = 3.36e-3 * np.array([0.3, -0.5, 0.8]) / np.linalg.norm([0.3, -0.5, 0.8])
+    truth = sky.copy()
+    truth[0] += solar @ np.array(hp.pix2vec(nside, np.arange(12 * nside**2)))
+    t = np.arange(n)
+    orbital = 2.7e-4 * np.array([-np.sin(2 * np.pi * t / n), np.cos(2 * np.pi * t / n), 0 * t])
+    data = []
+    for g, d in zip(gains, four_detectors(n, fs, rng, sky, nside)):
+        th, ph = d.pointing.theta, d.pointing.phi
+        pix = hp.ang2pix(nside, th, ph)
+        orb = np.sum(orbital * np.array([np.sin(th) * np.cos(ph), np.sin(th) * np.sin(ph), np.cos(th)]), axis=0)
+        data.append(dataclasses.replace(d, tod=g * (d.tod + truth[0][pix] - sky[0][pix] + orb), dipole=orb))
+    return _flagged(data, np.random.default_rng(1)), truth
+
+
+# the margins and runs of flagged samples filled with their conditional mean, then refilled (C++ -q 2 -G -y -Y 30)
+_ECM_GAPS = Gaps(unknowns="offset", fill="conditional_mean", margin_fill="conditional_mean",
+                 refill_iterations=300, refill_tol=1 / 30)
+
+
+def test_calibration_ecm():
+    """CalibrationParameters(method="ecm"): gains and maps from the refills of the margins and flags,
+    noiseless; the lambda step brings the gain common to all detectors, which the EM iterations converge
+    to slowly (fixed by the orbital dipole only), to the same accuracy."""
+    from pysanepic import CalibrationParameters
+
+    nside, n, fs = 16, 120_000, 10.0
+    true = np.array([1.01, 0.99, 1.005, 0.995])
+    data, truth = _ecm_data(nside, n, fs, true)
+    good = make_maps(data, nside, coordinates="E", params=GLSParameters(chunk_s=1200.0, maxiter=1)).maps[1] != hp.UNSEEN
+    params = GLSParameters(chunk_s=1200.0, pad_s=300.0, gaps=_ECM_GAPS, tol=1e-24, min_pol_rcond=0.0,
+                           angle_dtype=np.float64)
+    r = make_maps(data, nside, coordinates="E", params=params,
+                  calibration=CalibrationParameters(method="ecm", gain_period_s=np.inf))
+    g = np.array([x[0] for x in r.gains])
+    assert np.abs(g - true).max() < 1e-9, g - true
+    err = r.maps[:, good] - truth[:, good]
+    err[0] -= err[0].mean()  # I monopole unconstrained with 1/f weights
+    assert np.sqrt(np.mean(err**2)) < 1e-8 * truth[1:].std()
+    assert r.calibration_iterations == len(r.solve_iterations) and r.calibration.method == "ecm"
+    # without the lambda step, a few iterations leave a much larger common error
+    short = dataclasses.replace(params, gaps=dataclasses.replace(_ECM_GAPS, refill_iterations=10, refill_tol=None))
+    lam = [make_maps(data, nside, coordinates="E", params=short,
+                     calibration=CalibrationParameters(method="ecm", gain_period_s=np.inf, lambda_step=x)) for x in (True, False)]
+    common = [abs(np.mean([x[0] for x in res.gains]) - true.mean()) for res in lam]
+    assert common[0] < 0.1 * common[1], common
+    # Gaps.first_guess (the maps themselves): the first fills from the TOD minus the true sky
+    guessed = make_maps(data, nside, coordinates="E",
+                        params=dataclasses.replace(short, gaps=dataclasses.replace(short.gaps, first_guess=truth)),
+                        calibration=CalibrationParameters(method="ecm", gain_period_s=np.inf))
+    assert np.abs(np.array([x[0] for x in guessed.gains]) - true).max() < np.abs(np.array([x[0] for x in lam[0].gains]) - true).max()
+
+
+def test_first_guess_known_gains():
+    """Gaps.first_guess without calibration: the same maps once the refills have converged, and a first
+    solve closer to them than from m' = 0 when the guess is the sky."""
+    nside, n, fs = 16, 60_000, 10.0
+    data, truth = _ecm_data(nside, n, fs, [1.0] * 4)
+    data = [dataclasses.replace(d, tod=d.tod - d.dipole, dipole=None) for d in data]
+    gaps = dataclasses.replace(_ECM_GAPS, refill_iterations=1, refill_tol=None)
+    params = GLSParameters(chunk_s=1200.0, pad_s=300.0, gaps=gaps, tol=1e-20, min_pol_rcond=0.0)
+    runs = [make_maps(data, nside, coordinates="E", params=dataclasses.replace(params, gaps=dataclasses.replace(gaps, first_guess=x)))
+            for x in (None, truth)]
+    seen = runs[0].maps[1] != hp.UNSEEN
+    errors = []
+    for r in runs:
+        e = r.maps[:, seen] - truth[:, seen]
+        e[0] -= e[0].mean()
+        errors.append(np.sqrt(np.mean(e[1:] ** 2)))
+    assert errors[1] < errors[0], errors
+    with pytest.raises(ValueError, match="first_guess"):
+        make_maps(data, nside, params=dataclasses.replace(params, gaps=dataclasses.replace(gaps, first_guess=np.zeros(10))))
+
+
+def test_calibration_ecm_parameters():
+    from pysanepic import CalibrationParameters
+
+    with pytest.raises(ValueError, match="method"):
+        CalibrationParameters(method="em")
+    with pytest.raises(ValueError, match="gain_period_s"):
+        CalibrationParameters(method="ecm")
+    with pytest.raises(ValueError, match="mask"):
+        CalibrationParameters(method="ecm", gain_period_s=np.inf, mask=np.ones(12))
+    with pytest.raises(ValueError, match="first_guess"):
+        Gaps(margin_fill="conditional_mean", first_guess=np.zeros(12))
+    nside, n, fs = 8, 12_000, 10.0
+    data, _ = _ecm_data(nside, n, fs, [1.0] * 4)
+    cal = CalibrationParameters(method="ecm", gain_period_s=np.inf)
+    with pytest.raises(ValueError, match="refill_iterations"):
+        make_maps(data, nside, params=GLSParameters(chunk_s=600.0), calibration=cal)
+    params = GLSParameters(chunk_s=600.0, pad_s=60.0, gaps=Gaps(margin_fill="conditional_mean", refill_iterations=1))
+    with pytest.raises(ValueError, match="unknowns='offset'"):  # flagged samples
+        make_maps(data, nside, params=params, calibration=cal)
+    params = dataclasses.replace(params, gaps=dataclasses.replace(_ECM_GAPS, refill_iterations=1, refill_tol=None))
+    with pytest.raises(ValueError, match="dipole"):
+        make_maps([dataclasses.replace(d, dipole=None) for d in data], nside, params=params, calibration=cal)
+    with pytest.raises(ValueError, match="calibration other than"):
+        make_maps(data, nside, params=params, calibration=CalibrationParameters())
+
+
 @pytest.mark.parametrize("ncoeff", [None, 3, 32])
 def test_calibration_polynomial_flags(ncoeff):
     """Gaps(unknowns=Polynomial(...)) with calibration: the cuts (also Legendre ones, in

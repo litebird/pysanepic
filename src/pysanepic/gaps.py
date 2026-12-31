@@ -13,7 +13,7 @@ import contextlib
 import difflib
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields
 
 import ducc0
 import numba
@@ -168,8 +168,9 @@ class Gaps:
         noise at large scales; two refills usually suffice for the margins,
         the runs of flagged samples need more. With refill_tol, the maximum.
         The data are read refill_iterations + 1 times (a generator is turned
-        into a list). Not with calibration, sky_model, templates or
-        subpixel_order > 0.
+        into a list). Not with sky_model, templates, subpixel_order > 0 or
+        calibration, except CalibrationParameters(method="ecm"), fitted in
+        the refills.
     refill_tol : None (default: every solve to GLSParameters.tol) or a
         fraction in (0, 1): each refill stops when norm(r)^2 is this
         fraction of its value at the start of the refill (or at tol), and
@@ -179,6 +180,12 @@ class Gaps:
         of 20 refills earlier (stagnation: MapResult.converged is False).
         The residuals of every solve are divided by the norm(b)^2 of the
         first one. Fewer PCG iterations for the same maps.
+    first_guess : with refill_iterations, None (default) or maps m'
+        ((npol, npix) or (npix,) for I, RING, at the nside and in the
+        coordinates of the output maps), e.g. a dipole: the conditional fills
+        of the first solve are from the TOD minus P m' instead of the TOD
+        (their unknowns are still fitted), so that the filled samples hold
+        less sky signal (C++ -V).
     fill_tol, fill_maxiter : squared relative residual threshold (default
         1e-12) and maximum number of iterations (default 1000) of the CG of
         each conditional fill; failure raises RuntimeError.
@@ -205,6 +212,7 @@ class Gaps:
     fill_maxiter: int = 1000
     fill_preconditioner: str | None = "sine"
     seed: int = 0
+    first_guess: np.ndarray | None = field(default=None, compare=False, repr=False)
 
     def __post_init__(self):
         u = self.unknowns
@@ -232,6 +240,8 @@ class Gaps:
         if r and self.fill == "conditional_draw":
             raise ValueError("Gaps.refill_iterations is not possible with fill='conditional_draw' (a new draw at "
                              "each solve does not converge)")
+        if self.first_guess is not None and not r:
+            raise ValueError("Gaps.first_guess needs refill_iterations > 0")
         _validate_fill_solve(self.fill_tol, self.fill_maxiter, "Gaps.fill_tol, fill_maxiter")
         _one_of("Gaps.fill_preconditioner", self.fill_preconditioner, ("sine", None))
         s = self.seed
@@ -512,6 +522,18 @@ def _run_fills(tasks, gaps, nthreads):
     return [x for out, _ in done for x in out], max((it for _, it in done), default=0)
 
 
+def _smooth_below(n):
+    """The largest integer <= n whose prime factors are all <= 11 (fast FFTs)."""
+    while True:
+        k = n
+        for f in (2, 3, 5, 7, 11):
+            while k % f == 0:
+                k //= f
+        if k == 1:
+            return n
+        n -= 1
+
+
 def _gap_preconditioner(missing, weights, m, nthreads):
     """SPD own-noise approximation, with independent blocks for long runs.
 
@@ -523,6 +545,10 @@ def _gap_preconditioner(missing, weights, m, nthreads):
     The sine-symbol construction follows the tau-preconditioning approach,
     https://arxiv.org/abs/1404.5332 (no spectral-equivalence claim here for
     arbitrary supplied spectra or detector common modes).
+    The DST-I of a run of length L is an FFT of length L + 1: the block is
+    cut to the largest L' <= L with L' + 1 a product of primes <= 11 (the
+    last L - L' samples of the run keep the diagonal), e.g. 28 799 instead of
+    28 800 samples, 3 times faster (28 801 = 83 x 347); only the speed of the CG.
     """
     diagonal = (2 * weights.sum(axis=1) - weights[:, 0]
                 - (weights[:, -1] if m % 2 == 0 else 0.0)) / m
@@ -537,6 +563,8 @@ def _gap_preconditioner(missing, weights, m, nthreads):
         for length, position in zip(lengths[long], positions[long]):
             length, position = int(length), int(position)
             full = length == m
+            if not full:
+                length = _smooth_below(length + 1) - 1
             key = row, length
             if key not in cache:
                 spectrum = (weights[row] if full else np.interp(

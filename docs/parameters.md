@@ -415,7 +415,32 @@ that residual is not 2 times below the one of 20 refills earlier
 (`MapResult.converged` is then `False`). `refill_iterations` is then a
 maximum. The residuals of every solve are divided by $\lvert b\rvert^2$ of the first one, as SANEPIC's
 `var00`. The refills read the data `refill_iterations + 1` times and are
-not available with calibration, `sky_model`, templates or sub-pixel terms.
+not available with `sky_model`, templates, sub-pixel terms or calibration,
+except the ECM calibration below.
+
+`Gaps(first_guess=maps)` (C++ `-V`) gives the maps $m'$ of the first solve,
+e.g. a dipole: its fills are then from the TOD minus $P m'$, so that they
+hold less sky signal; the next refills use the previous maps as before.
+
+`CalibrationParameters(method="ecm")` (C++ `-r`) fits one gain per
+detector inside the refills, an expectation conditional maximization: each
+refill fills the missing samples with the gains of the previous one, solves
+the maps of the TOD calibrated by $1/g$, then fits the gains on the filled
+TOD, normalized by the orbital dipole (`DetectorData.dipole`, needed). With
+`lambda_step=True` (default, C++ `-x`) a step along the degeneracy of a
+common scale of the gains and of the maps follows each fit, which makes the
+absolute gain converge in far fewer refills. It needs
+`Gaps.refill_iterations`, `gain_period_s=np.inf`, and with flagged samples
+`Gaps(unknowns="offset", fill="conditional_mean")`; `MapResult.gains` has
+the gains and `calibration_iterations` the number of fits.
+
+```python
+gaps = Gaps(unknowns="offset", fill="conditional_mean", margin_fill="conditional_mean",
+            refill_iterations=400, refill_tol=1 / 30, fill_tol=1e-16, fill_maxiter=5000,
+            first_guess=dipole_maps)
+res = make_maps(data, nside, params=GLSParameters(gaps=gaps),
+                calibration=CalibrationParameters(method="ecm", gain_period_s=np.inf))
+```
 
 ### Random seeds and MPI
 
