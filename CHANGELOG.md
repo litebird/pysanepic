@@ -9,7 +9,7 @@
   known norm(b)^2 (the calibration iterations that reuse the GLS, the refills
   of the gaps) and nonzero prior means cost no product of their own. The
   calibration iterations that reuse the GLS keep the preconditioner of the
-  template amplitudes (`GLS.set_templates(reuse_diagonal=True)`).
+  template amplitudes (`GLS.set_templates(reuse_diagonal=True)`). (#105)
 
 ## 0.7.1 (2026-12-31)
 
