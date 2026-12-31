@@ -10,8 +10,10 @@
 - The C++ SANEPIC has the same rule in `-Y`, and new options: `-o`
   (subtraction of the orbital dipole), `-r` (ECM fit of one gain per
   detector, normalized by the orbital dipole), `-x` (step along the
-  degeneracy of the gains and the maps) and `-V` (maps subtracted before the
-  inpainting of the first iteration).
+  degeneracy of the gains and the maps), `-V` (maps subtracted before the
+  inpainting of the first iteration), and `-Q` / `-U` (tolerance and maximum
+  of iterations of the CG of the inpainting, as `Gaps.fill_tol` and
+  `fill_maxiter`; defaults 1e-12 and 1000).
 
 ## 0.7.0 (2026-12-31)
 
