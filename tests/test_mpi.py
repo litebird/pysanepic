@@ -63,6 +63,32 @@ def test_make_maps_mpi_padding():
         assert np.abs(res.maps[seen] - ref.maps[seen]).max() < 1e-8 * np.abs(ref.maps[seen]).max()
 
 
+def test_qu_only_mpi():
+    """Q/U-only maps with flagged samples, thirds of the TOD on different ranks: the serial result."""
+    import healpy as hp
+
+    from pysanepic import DetectorData, make_maps
+    from test_qu_only import NOISE, NSIDE as nside, PARAMS, FHWP, FS, N, intensity, pointing
+
+    comm = MPI.COMM_WORLD
+    p, v = pointing()
+    flags = np.zeros(N, bool)
+    flags[5000:5100] = flags[90_000:90_020] = True
+    chi, tod = 2 * np.pi * FHWP * np.arange(N) / FS, np.where(flags, np.nan, intensity(p, v))
+    tod += 1e-6 * np.cos(2 * p.psi + 4 * chi)
+    data = [DetectorData(tod=tod[sl], flags=flags[sl], hwp_angle=chi[sl], sampling_rate_hz=FS, noise=NOISE, name="a",
+                         pointing=dataclasses.replace(p, theta=p.theta[sl], phi=p.phi[sl], psi=p.psi[sl]))
+            for sl in (slice(q, q + N // 3) for q in range(0, N, N // 3))]
+    for full_maps in ("rank", "node"):
+        kw = dict(coordinates="E", params=dataclasses.replace(PARAMS, tol=1e-18, full_maps=full_maps))
+        res = make_maps(data[comm.rank :: comm.size], nside, comm=comm, **kw)
+        ref = make_maps(data, nside, **kw)
+        assert np.array_equal(res.hit_map, ref.hit_map)
+        seen = ref.maps != hp.UNSEEN
+        assert np.array_equal(res.maps != hp.UNSEEN, seen) and not seen[0].any() and seen[1].any()
+        assert np.abs(res.maps[seen] - ref.maps[seen]).max() < 1e-12
+
+
 def test_flag_refills_mpi():
     """Runs of flagged samples and margins filled with their conditional mean,
     with refills (refill_iterations, then refill_tol), halves of each
@@ -603,6 +629,7 @@ def test_node_shared_map():
 if __name__ == "__main__":
     test_mpi_matches_serial()
     test_make_maps_mpi_padding()
+    test_qu_only_mpi()
     test_flag_refills_mpi()
     test_make_maps_mpi_subpixel_sky_model()
     test_more_ranks_than_pixels()
