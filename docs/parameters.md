@@ -454,7 +454,8 @@ with α = 1 and $f_\text{knee}$ = 0.1 Hz, in chunks of 24 h, both methods give
 the same gains (common error ≤ 3·10⁻⁴) and maps, and `"linear"` is about twice
 as fast. With α = 2, the gains of `"linear"` have common errors of up to
 several per cent, with margins of zeros or extrapolated, those of `"ecm"`
-about 10⁻³, and its maps much less noise at large scales
+1.6·10⁻³ rms and at most 4·10⁻³ over 14 noise realizations, without a
+significant mean, and its maps much less noise at large scales
 (`tools/benchmark_calibration_methods.py`).
 
 ```python
