@@ -369,7 +369,10 @@ class MapResult:
     nside, coordinates : pixelization of the maps.
     iterations : number of PCG iterations.
     converged : whether norm(r)^2 / norm(b)^2 < tol was reached; False if the
-        refills stopped by stagnation (Gaps.refill_tol).
+        refills stopped by stagnation (Gaps.refill_tol). With
+        CalibrationParameters(method="ecm"), also False if the last refill
+        started above tol (after one PCG iteration): the maps, so the gains,
+        were still changing.
     residuals : norm(r)^2 / norm(b)^2 at each iteration. With calibration,
         iterations, converged and residuals are those of the last GLS solve.
     gains : with calibration, the gains of the DetectorData of this rank (in

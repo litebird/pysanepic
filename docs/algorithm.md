@@ -225,6 +225,23 @@ $3\times10^{-4} \to 3\times10^{-8} \to 5\times10^{-15}$.
 `gain_tol` stops the iterations when the largest $|\delta g|$ (a maximum over
 the MPI processes) is below it.
 
+With `method="ecm"`, the gains (one per `DetectorData`) are not unknowns of the
+PCG but are fitted between the [refills](parameters.md#refills), an
+expectation conditional maximization. Each refill fills the missing samples
+with the current gains and maps and solves for the maps of $d/g - D$, with the
+weights $g^2 N^{-1}$. Then, with $Y$ the filled TOD in the units of $d$ and
+$s = P m + D$ (0 in the missing samples),
+
+$$g = \frac{s^T N^{-1} Y}{s^T N^{-1} s}$$
+
+for each `DetectorData`, and with `lambda_step` a common factor of all of them,
+
+$$\lambda = \frac{\sum g\,D^T N^{-1} (Y - g\,P m)}{\sum g^2\,D^T N^{-1} D},$$
+
+with $g \leftarrow \lambda g$ and $m \leftarrow m / \lambda$: $g\,P m$ does not
+change, so only $D$ fixes $\lambda$, along the direction in which the fits
+converge slowly.
+
 ## Sky model and templates
 
 A sky model $S$ is subtracted from the TOD, $d - S(t) = P\,m_\text{res} + n$,
