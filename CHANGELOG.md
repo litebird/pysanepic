@@ -22,6 +22,12 @@
   reuse the GLS of the previous one (only the noise weights change) and the
   preconditioner of the conditional fills uses fast FFT lengths: the same
   maps within the tolerances, faster. (#107)
+- New `Gaps.refill_acceleration` (default 5; 0: none, as the C++): from the
+  fourth refill, the maps and the gains that start each refill are combined
+  with those of the previous ones (Anderson acceleration). The same maps at
+  convergence in fewer refills: on one year of 8 detectors with flags and a
+  steep 1/f noise (α = 2), 24 instead of 91, and 26 instead of 118 for the ECM
+  calibration. (#107)
 - Fewer products in the PCG, with the same maps within the tolerance: the
   true residual (float64) is recomputed after 10 iterations, then at intervals
   that double while the residual of the recursion has not drifted from it,

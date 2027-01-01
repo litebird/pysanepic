@@ -186,7 +186,8 @@ def test_matches_cpp_flags_inpaint_iterations(reduce):
         extra = ["-S", "2"] + (["-Y", f"{reduce:g}"] if reduce else [])
         counts, _ = _run_cpp_refills(exe, d, margin, niter, *extra)
         gaps = Gaps(unknowns="offset", fill="conditional_mean", margin_fill="conditional_mean",
-                    refill_iterations=niter, refill_tol=1 / reduce if reduce else None)
+                    refill_iterations=niter, refill_tol=1 / reduce if reduce else None,
+                    refill_acceleration=0)
         params = GLSParameters(chunk_s=NS / fs, pad_s=margin / fs, gaps=gaps, preconditioner="jacobi", min_pol_rcond=0.0, tol=1e-15)
         res = make_maps(_detectors(d, "_f"), NSIDE, coordinates="E", params=params)
         last = len(counts) - 1
@@ -224,7 +225,7 @@ def test_matches_cpp_refill_stagnation():
         counts, out = _run_cpp_refills(exe, d, margin, niter, "-S", str(niter), "-Y", "30", "-T", str(tol),
                                        "-t", str(maxiter), "-Q", str(fill_tol))
         gaps = Gaps(unknowns="offset", fill="conditional_mean", margin_fill="conditional_mean",
-                    refill_iterations=niter, refill_tol=1 / 30, fill_tol=fill_tol)
+                    refill_iterations=niter, refill_tol=1 / 30, refill_acceleration=0, fill_tol=fill_tol)
         params = GLSParameters(chunk_s=NS / fs, pad_s=margin / fs, gaps=gaps, preconditioner="jacobi",
                                min_pol_rcond=0.0, tol=tol, maxiter=maxiter)
         res = make_maps(_detectors(d, "_f"), NSIDE, coordinates="E", params=params)
@@ -284,7 +285,7 @@ def test_matches_cpp_ecm_gains():
         counts, out = _run_cpp_refills(exe, d, margin, niter, "-S", str(niter), "-Y", "30", "-r", "1", "-R", "1",
                                        "-x", "1", "-V", f"{d}/guess_%s")
         gaps = Gaps(unknowns="offset", fill="conditional_mean", margin_fill="conditional_mean",
-                    refill_iterations=niter, refill_tol=1 / 30, first_guess=np.fromfile(f"{d}/guess_I"))
+                    refill_iterations=niter, refill_tol=1 / 30, refill_acceleration=0, first_guess=np.fromfile(f"{d}/guess_I"))
         params = GLSParameters(chunk_s=NS / fs, pad_s=margin / fs, gaps=gaps, preconditioner="jacobi",
                                min_pol_rcond=0.0, tol=1e-15)
         dets = [dataclasses.replace(x, dipole=o) for x, o in zip(_detectors(d, "_f"), dipoles)]

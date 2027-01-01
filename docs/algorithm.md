@@ -185,7 +185,12 @@ model or the true-residual acceptance criterion; it can be disabled with
 With `refill_iterations`, the missing samples with a conditional mean are
 filled again after each solve from the TOD minus the sky of its maps, with
 no unknowns (their offsets removed), and the PCG restarts from the previous
-solution: an EM algorithm that converges to the GLS without them.
+solution: an EM algorithm that converges to the GLS without them. It is a
+fixed-point iteration $u \leftarrow F(u)$ of the maps (and of the gains of the
+ECM calibration), which Anderson acceleration (`refill_acceleration`) makes
+faster: with $f = F(u) - u$ and $\Delta$ the differences between the last
+refills, the next $u$ is $F(u) - \Delta F\,c$, with the $c$ that minimizes
+$\lvert f - \Delta f\,c\rvert$.
 
 ## Calibration
 
@@ -267,7 +272,7 @@ of $A x = e_j$ ($\Pi e_j$), one PCG solve per shared amplitude
   (`margin_fill="conditional_mean"`, the C++ `-q 2`), and refills from the
   TOD minus the previous maps without margin offsets
   (`refill_iterations`, the C++ `-y`, with `refill_tol`, the inverse of the
-  C++ `-Y`);
+  C++ `-Y`) and their acceleration (`refill_acceleration`, not in the C++);
 - flagged samples (the C++ code reads the options `-g` and `-M` but does
   not use them; it has `-G` for the runs of flagged samples filled as the
   margins, `Gaps(unknowns="offset", fill="conditional_mean")`);

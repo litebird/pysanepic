@@ -180,6 +180,14 @@ class Gaps:
         of 20 refills earlier (stagnation: MapResult.converged is False).
         The residuals of every solve are divided by the norm(b)^2 of the
         first one. Fewer PCG iterations for the same maps.
+    refill_acceleration : number of previous refills (default 5) combined to
+        start each one (Anderson acceleration), from the fourth: the maps m'
+        of the fills and the start of the PCG (and the gains of
+        CalibrationParameters "ecm") are extrapolated from those of the last
+        refills, instead of being those of the last one. The same maps at
+        convergence, in fewer refills with runs of flagged samples and a steep
+        1/f noise; twice this number of maps in memory, shared among the MPI
+        processes. 0: none, as the C++.
     first_guess : with refill_iterations, None (default) or maps m'
         ((npol, npix) or (npix,) for I, RING, at the nside and in the
         coordinates of the output maps), e.g. a dipole: the conditional fills
@@ -208,6 +216,7 @@ class Gaps:
     margin_fill: str = "zero"
     refill_iterations: int = 0
     refill_tol: float | None = None
+    refill_acceleration: int = 5
     fill_tol: float = 1e-12
     fill_maxiter: int = 1000
     fill_preconditioner: str | None = "sine"
@@ -235,6 +244,11 @@ class Gaps:
                 raise ValueError(f"Gaps.refill_tol must be None or a fraction in (0, 1), not {t!r}")
             if not r:
                 raise ValueError("Gaps.refill_tol needs refill_iterations > 0")
+        a = self.refill_acceleration
+        if isinstance(a, (bool, np.bool_)) or not isinstance(a, (int, np.integer)) or a < 0:
+            raise ValueError(f"Gaps.refill_acceleration must be an int >= 0, not {a!r}")
+        if not r and a != type(self).refill_acceleration:
+            raise ValueError("Gaps.refill_acceleration needs refill_iterations > 0")
         if r and "conditional_mean" not in (self.fill, self.margin_fill):
             raise ValueError("Gaps.refill_iterations needs fill or margin_fill 'conditional_mean'")
         if r and self.fill == "conditional_draw":

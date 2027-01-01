@@ -418,6 +418,17 @@ maximum. The residuals of every solve are divided by $\lvert b\rvert^2$ of the f
 not available with `sky_model`, templates, sub-pixel terms or calibration,
 except the ECM calibration below.
 
+With many refills (runs of flagged samples, a steep 1/f noise) each one
+corrects only a few per cent of the remaining error. From the fourth refill,
+`refill_acceleration` (default 5) therefore starts each one from a
+combination of that number of previous refills (Anderson acceleration) of
+the maps, and of the gains of the ECM calibration below. The maps at
+convergence are the same. On one year of 8 detectors with
+$f_\text{knee}$ = 0.1 Hz, α = 2 and 5 % of flagged samples, 24 refills
+instead of 91, and 26 instead of 118, stopped by stagnation, with the ECM. The
+memory is about twice that number of maps, shared among the MPI processes;
+0 gives the plain refills of the C++.
+
 `Gaps(first_guess=maps)` (C++ `-V`) gives the maps $m'$ of the first solve,
 e.g. a dipole: its fills are then from the TOD minus $P m'$, so that they
 hold less sky signal; the next refills use the previous maps as before.
@@ -437,6 +448,14 @@ fits. The gains need many more refills than the maps (tens, not two): set
 `refill_tol` and a large `refill_iterations`, and check
 `MapResult.converged`, which is `True` only if the last refill started with a
 residual (after one PCG iteration) ≤ `tol`.
+
+When to use it, on one year of 8 simulated detectors with constant gains:
+with α = 1 and $f_\text{knee}$ = 0.1 Hz, in chunks of 24 h, both methods give
+the same gains (common error ≤ 3·10⁻⁴) and maps, and `"linear"` is about twice
+as fast. With α = 2, the gains of `"linear"` have common errors of up to
+several per cent, with margins of zeros or extrapolated, those of `"ecm"`
+about 10⁻³, and its maps much less noise at large scales
+(`tools/benchmark_calibration_methods.py`).
 
 ```python
 gaps = Gaps(unknowns="offset", fill="conditional_mean", margin_fill="conditional_mean",

@@ -135,6 +135,8 @@ def test_gaps_parameters():
         (dict(refill_iterations=1, margin_fill="extrapolate"), "conditional_mean"),
         (dict(refill_iterations=-1, margin_fill="conditional_mean"), "refill_iterations"),
         (dict(refill_tol=0.1), "refill_iterations"),
+        (dict(refill_acceleration=3), "refill_iterations"),
+        (dict(refill_iterations=2, refill_acceleration=-1, margin_fill="conditional_mean"), "refill_acceleration"),
         (dict(refill_iterations=2, refill_tol=30.0, margin_fill="conditional_mean"), "refill_tol"),
         (dict(unknowns="offset", fill="conditional_draw"), "needs fill"),
         (dict(unknowns="sample", fill="linear"), "needs fill"),
@@ -322,6 +324,41 @@ def test_refill_tol():
 
     assert error(fast) < 1.5 * error(full), (error(fast), error(full))
     assert error(fast) < 1e-5 * np.abs(sky).max()
+
+
+def test_refill_acceleration():
+    """Gaps.refill_acceleration: the maps and the gains of the plain refills, in fewer of them, with runs of
+    flagged samples and a steep 1/f noise (the case where the refills converge slowly)."""
+    from pysanepic import CalibrationParameters
+
+    nside, n, fs = 8, 60_000, 10.0
+    data, _ = _ecm_data(nside, n, fs, [1.01, 0.99, 1.005, 0.995])
+    rng = np.random.default_rng(3)
+    noise = OneOverFNoise(net_ukrts=40.0, fknee_hz=0.1, alpha=2.0, fmin_hz=1e-4)
+    f = np.fft.rfftfreq(n, 1 / fs)
+    data = [dataclasses.replace(d, noise=noise, tod=d.tod + np.fft.irfft(np.fft.rfft(rng.normal(size=n)) / np.sqrt(noise.weights(n, fs)), n))
+            for d in data]
+
+    def solve(depth, calibration, data):
+        gaps = dataclasses.replace(_ECM_GAPS, refill_acceleration=depth)
+        res = make_maps(data, nside, coordinates="E", calibration=calibration,
+                        params=GLSParameters(chunk_s=600.0, pad_s=100.0, gaps=gaps, tol=1e-12))
+        assert res.converged, (depth, res.solve_iterations)
+        return res
+
+    for calibration in (None, CalibrationParameters(method="ecm", gain_period_s=np.inf)):
+        dets = data if calibration else [dataclasses.replace(d, tod=d.tod - d.dipole, dipole=None) for d in data]
+        plain, fast = solve(0, calibration, dets), solve(5, calibration, dets)
+        assert len(fast.solve_iterations) < 0.5 * len(plain.solve_iterations), (len(fast.solve_iterations), len(plain.solve_iterations))
+        seen = plain.maps != hp.UNSEEN
+        assert np.array_equal(fast.maps != hp.UNSEEN, seen)
+        diff = np.where(seen, fast.maps - plain.maps, 0.0)
+        diff[0][seen[0]] -= diff[0][seen[0]].mean()  # I monopole unconstrained with 1/f weights
+        # 1e-4 at most from those of a tol of 1e-22, both
+        assert np.abs(diff).max() < 3e-4 * np.abs(plain.maps[seen]).max()
+        if calibration:
+            g, g0 = (np.array([x[0] for x in r.gains]) for r in (fast, plain))
+            assert np.abs(g - g0).max() < 3e-4, g - g0
 
 
 def test_refill_tol_stagnation():

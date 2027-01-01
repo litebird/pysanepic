@@ -109,7 +109,7 @@ def main():
     for name, default in dict(days=365.0, fs=1.0, net=40.0, fknee=0.02, alpha=1.0, fmin=1e-5, chunk_s=DAY, pad_s=4 * 3600.0,
                               flagged=0.05, tol=1e-12).items():
         p.add_argument(f"--{name}", type=float, default=default)
-    for name, default in dict(nside=128, detectors=8, seed=0, refills=400).items():
+    for name, default in dict(nside=128, detectors=8, seed=0, refills=400, acceleration=5).items():
         p.add_argument(f"--{name}", type=int, default=default)
     p.add_argument("--runs", nargs="+", choices=["known_zero", "known_extrapolate", "known_refill", "linear", "linear_extrapolate", "ecm"],
                    default=["known_zero", "known_refill", "linear", "ecm"])
@@ -122,7 +122,7 @@ def main():
     mine = gains[rank :: size]
     zero = Gaps()
     refill = Gaps(unknowns="offset", fill="conditional_mean", margin_fill="conditional_mean", refill_iterations=args.refills,
-                  refill_tol=1 / 30, first_guess=dipole)
+                  refill_tol=1 / 30, refill_acceleration=args.acceleration, first_guess=dipole)
     results = {"args": vars(args), "ranks": size}
     for run in args.runs:
         known = run.startswith("known")

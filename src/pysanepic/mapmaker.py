@@ -1324,7 +1324,9 @@ def _make_maps_refill(data, nside, coordinates, params, comm, nthreads, verbose,
     _REFILL_STALL_PASSES (20) refills, is not _REFILL_STALL_FACTOR (2) times
     below that of 20 refills earlier (stagnation). From the second refill,
     the GLS of the previous one is reused (the same chunks and pixels), with
-    the noise weights of this one.
+    the noise weights of this one. With Gaps.refill_acceleration, the maps,
+    the start of the PCG and the gains of each refill are combined with those
+    of the previous ones (_Acceleration).
 
     With `calibration` (method "ecm"), each solve uses the TOD calibrated
     with the current gains g' (D subtracted) and N^-1 weighted by g'^2, and
@@ -1366,6 +1368,8 @@ def _make_maps_refill(data, nside, coordinates, params, comm, nthreads, verbose,
 
     sol = solve(first_guess=guess)
     res, x, info = sol.result(), sol.m, sol.info
+    acceleration = _Acceleration(gaps.refill_acceleration, comm) if gaps.refill_acceleration else None
+    gls = None  # that of the last refill
     sol = None
     counts, fills, bb = [res.iterations], [res.fill_iterations], info["bb"]
     lam = 1.0
@@ -1380,8 +1384,14 @@ def _make_maps_refill(data, nside, coordinates, params, comm, nthreads, verbose,
         prev = np.where(res.maps == hp.UNSEEN, 0.0, res.maps) / lam
         if lam != 1.0:
             x = x / lam
+        if acceleration is not None and gls is not None:  # not the first solve: it has other unknowns
+            mixed = acceleration.step(gls, x, gains)
+            if mixed is not None:
+                x, gains = mixed
+                prev = gls._freeze(gls._healpix(x, nside, 0.0))
+        gls = None
         sol = solve(refill_maps=prev, x0=x, bb=bb)
-        new, x, info = sol.result(), sol.m, sol.info
+        new, x, info, gls = sol.result(), sol.m, sol.info, sol.gls
         sol = None
         counts.append(new.iterations)
         fills.append(new.fill_iterations)
@@ -1415,6 +1425,63 @@ def _make_maps_refill(data, nside, coordinates, params, comm, nthreads, verbose,
         res.calibration = calibration
         res.calibration_iterations = len(counts) - 1
     return res
+
+
+class _Acceleration:
+    """Anderson acceleration of the refills (Gaps.refill_acceleration).
+
+    A refill (with the fit of the gains that follows) is a fixed-point
+    iteration u -> F(u) of u = (maps of the fills, gains). The next u is F(u)
+    minus the combination of the differences of the last `depth` F(u) for
+    which the same combination of those of f = F(u) - u is the closest to f,
+    which leaves the fixed point unchanged. If the norm of f doubles, the
+    previous refills are forgotten. Each process keeps its share of the
+    pixels (gls.lo to gls.hi) and its gains."""
+
+    def __init__(self, depth, comm):
+        self.depth, self.comm = depth, comm
+        self.u = self.last = None  # the u of the last refill, its (F(u), f)
+        self.diffs = []  # the differences of (F(u), f) between consecutive refills
+        self.norm = np.inf
+
+    def _sum(self, a):
+        return a if self.comm is None else self.comm.allreduce(a)
+
+    def step(self, gls, x, gains):
+        """The next (maps, gains) after a refill that gave the solution x and
+        `gains`, or None: those themselves. Collective with MPI."""
+        new = (x[:, gls.lo : gls.hi].copy(), np.array(gains, dtype=float))
+        if self._sum(int(self.u is None or self.u[0].shape != new[0].shape)) > 0:
+            self.u, self.last, self.diffs, self.norm = new, None, [], np.inf
+            return None
+        # a relative change of the gains counts as the same one of the maps
+        total = self._sum(np.array([np.vdot(new[0], new[0]), len(gains)]))
+        scale = total[0] / total[1]
+
+        def dots(pairs):
+            return self._sum(np.array([np.vdot(a[0], b[0]) + scale * np.dot(a[1], b[1]) for a, b in pairs]))
+
+        f = tuple(a - b for a, b in zip(new, self.u))
+        norm = np.sqrt(dots([(f, f)])[0])
+        if norm > 2 * self.norm:
+            self.last, self.diffs = None, []
+        self.norm = norm
+        if self.last is not None:
+            self.diffs.append(tuple(tuple(a - b for a, b in zip(p, q)) for p, q in zip((new, f), self.last)))
+            self.diffs = self.diffs[-self.depth :]
+        self.last, self.u = (new, f), new
+        n = len(self.diffs)
+        if n == 0 or norm == 0:
+            return None
+        df = [d[1] for d in self.diffs]
+        d = dots([(a, b) for a in df for b in [*df, f]]).reshape(n, n + 1)
+        s = np.diag(d).copy()
+        s = np.where(s > 0, 1 / np.sqrt(np.where(s > 0, s, 1.0)), 0.0)
+        c = s * np.linalg.lstsq(d[:, :n] * np.outer(s, s), d[:, n] * s, rcond=1e-10)[0]
+        if self.comm is not None:
+            c = self.comm.bcast(c)  # the same on every process, to the last digit
+        self.u = tuple(a - sum(ci * dF[i] for ci, (dF, _) in zip(c, self.diffs)) for i, a in enumerate(new))
+        return gls.full(self.u[0]), [float(g) for g in self.u[1]]
 
 
 def _first_guess(maps, nside, npol):
