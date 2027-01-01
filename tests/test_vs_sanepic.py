@@ -241,10 +241,9 @@ def test_matches_cpp_refill_stagnation():
     assert np.abs(diff).max() < 1e-5 * np.abs(ref).max(), np.abs(diff).max(axis=1)
 
 
-
 def _add_gains_and_orbital_dipole(d, gains):
     """data_<det>.bi becomes g (data + o), with o an orbital-like dipole (the
-    direction of each sample on a velocity turning once over the run, not
+    direction of each sample on a velocity turning 3 times over the run, not
     fixed on the sky), written to orbdip_<det> as the C++ -r reads it; the
     first guess guess_<I|Q|U> (C++ -V, Gaps.first_guess) is the input I, 0 in
     Q and U. Returns the dipole of each detector."""

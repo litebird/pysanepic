@@ -206,7 +206,7 @@ def test_calibration_ecm_mpi():
     gains = comm.gather(res.gains)
     if comm.rank == 0:
         ref = make_maps(data, nside, **kw)
-        assert res.calibration_iterations == ref.calibration_iterations == 7
+        assert res.calibration_iterations == ref.calibration_iterations == 6
         for r in range(comm.size):
             for g, g0 in zip(gains[r], ref.gains[r :: comm.size]):
                 assert np.abs(g - g0).max() < 1e-9, (g, g0)

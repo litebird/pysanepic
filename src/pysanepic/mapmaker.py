@@ -788,7 +788,11 @@ class CalibrationParameters:
         solar dipole stays in the maps). One gain per DetectorData
         (gain_period_s inf); n_iter, gain_tol, mask, prior, tol and
         covariance_fixed_gains are not used (refill_iterations, refill_tol
-        and the stopping rules of the refills apply). Not with sky_model,
+        and the stopping rules of the refills apply); give refill_tol and a
+        large refill_iterations: the gains need many more refills than the
+        maps, and MapResult.converged is True only if the residual after one
+        PCG iteration of the last refill is <= GLSParameters.tol. The gains
+        returned are those of the last maps. Not with sky_model,
         templates or DetectorGroup; with flagged samples, needs
         Gaps(unknowns="offset", fill="conditional_mean").
     lambda_step : with method "ecm", after each fit of the gains, rescale
@@ -820,6 +824,8 @@ class CalibrationParameters:
                 raise ValueError("CalibrationParameters(method='ecm') has one gain per DetectorData: gain_period_s=np.inf")
             unused = [k for k, v in (("mask", self.mask), ("prior", self.prior), ("tol", self.tol)) if v is not None]
             unused += ["covariance_fixed_gains"] if self.covariance_fixed_gains else []
+            unused += ["gain_tol"] if self.gain_tol is not None else []
+            unused += ["n_iter"] if self.n_iter != type(self).n_iter else []
             if unused:
                 raise ValueError(f"CalibrationParameters(method='ecm') does not use {', '.join(unused)}")
         if self.gain_tol is not None and not self.gain_tol > 0:
@@ -1322,9 +1328,9 @@ def _make_maps_refill(data, nside, coordinates, params, comm, nthreads, verbose,
 
     With `calibration` (method "ecm"), each solve uses the TOD calibrated
     with the current gains g' (D subtracted) and N^-1 weighted by g'^2, and
-    is followed by the fit of the gains on its maps, with its filled data
-    (_ecm_gains); after the first solve, an E step with its maps and g = 1
-    comes first (the starting point (m', g'))."""
+    comes after the fit of the gains on the previous maps, with their filled
+    data (_ecm_gains): the gains returned are those of the last maps. Before
+    the first fit, an E step with the first maps and g = 1."""
     data = list(data)
     gaps = params.gaps
     root = comm is None or comm.rank == 0
@@ -1340,10 +1346,13 @@ def _make_maps_refill(data, nside, coordinates, params, comm, nthreads, verbose,
                              "Gaps(unknowns='offset', fill='conditional_mean')")
     guess = _first_guess(gaps.first_guess, nside, 1 if params.stokes == "I" else 3)
     gains = [1.0] * len(data)
-    state = {}  # the GLS of the refills, and the filled chunks of the last solve
+    # the GLS of the refills (not reused with a DetectorGroup) and, for "ecm" only, the filled chunks of the last solve
+    state = {"tod": None, "spans": None} if ecm else None if any(isinstance(d, DetectorGroup) for d in data) else {}
 
     def solve(**kw):
-        dets = [_ecm_data(d, g) for d, g in zip(data, gains)] if ecm else data
+        if ecm:
+            state["tod"] = None  # freed before the new ones
+        dets = (_ecm_data(d, g) for d, g in zip(data, gains)) if ecm else data  # one calibrated TOD at a time
         return _make_maps(dets, nside, coordinates, params, comm, nthreads, verbose, state=state, **kw)
 
     def fit_gains(res):
@@ -1359,14 +1368,15 @@ def _make_maps_refill(data, nside, coordinates, params, comm, nthreads, verbose,
     res, x, info = sol.result(), sol.m, sol.info
     sol = None
     counts, fills, bb = [res.iterations], [res.fill_iterations], info["bb"]
-    lam, n_gain = 1.0, 0
-    if ecm:  # the E step with the first maps and g = 1, then the first gains: the starting point (m', g')
+    lam = 1.0
+    if ecm:  # the E step with the first maps and g = 1
+        state["tod"] = None
         prior = np.where(res.maps == hp.UNSEEN, 0.0, res.maps)
         state["tod"], state["spans"] = _filled_chunks(data, nside, coordinates, params, comm, nthreads, prior)
-        lam = fit_gains(res)
-        n_gain += 1
     first = []  # with refill_tol, the residual after one PCG iteration of each refill
     for k in range(gaps.refill_iterations):
+        if ecm:
+            lam = fit_gains(res)
         prev = np.where(res.maps == hp.UNSEEN, 0.0, res.maps) / lam
         if lam != 1.0:
             x = x / lam
@@ -1375,9 +1385,6 @@ def _make_maps_refill(data, nside, coordinates, params, comm, nthreads, verbose,
         sol = None
         counts.append(new.iterations)
         fills.append(new.fill_iterations)
-        if ecm:
-            lam = fit_gains(new)
-            n_gain += 1
         if verbose and root:
             seen = (new.maps != hp.UNSEEN) & (res.maps != hp.UNSEEN)
             change = [np.sqrt(np.mean((a[s] - b[s]) ** 2)) if s.any() else 0.0
@@ -1402,9 +1409,11 @@ def _make_maps_refill(data, nside, coordinates, params, comm, nthreads, verbose,
     res.solve_iterations = counts
     res.fill_iterations = max(fills)
     if ecm:
+        # not only the PCG of the last refill: the maps (so the gains) no longer change
+        res.converged = bool(res.converged and (len(res.residuals) < 2 or res.residuals[1] <= params.tol))
         res.gains = [np.array([g]) for g in gains]
         res.calibration = calibration
-        res.calibration_iterations = n_gain
+        res.calibration_iterations = len(counts) - 1
     return res
 
 
@@ -1443,7 +1452,7 @@ def _filled_chunks(data, nside, coordinates, params, comm, nthreads, prior):
     flagged samples filled from the TOD minus P prior, without a GLS;
     returns (chunk TODs, spans)."""
     chunks = _ChunkBuilder(nside, coordinates, params, comm, resolve_nthreads(nthreads), None, prior, layout=False)
-    for j, d in chunks.items([_ecm_data(d, 1.0) for d in data]):
+    for j, d in chunks.items(_ecm_data(d, 1.0) for d in data):
         chunks.add_item(j, d)
     return chunks.tod, chunks.spans
 
@@ -2041,6 +2050,9 @@ class _ChunkBuilder:
             self.spans += [(j, a, b) for a, b in pieces]
             if not self.reuse and self.layout:  # the GLS has pixels, angles and weights already
                 self._add_layout(d, det, pix, angle, offsets, pieces)
+            elif not self.layout:  # the GLS of the previous refill: new weights only
+                for a, b in pieces:
+                    self._add_weights(d, b - a + 2 * int(round(self.params.pad_s * d.sampling_rate_hz)))
         return list(range(first, len(self.tod))), fills
 
     def _detector_tod(self, d, j, pix, angle, loc, offsets, sample, sampled):
@@ -2142,6 +2154,15 @@ class _ChunkBuilder:
             self.names.append(d.name)  # for binned_weights by name
         return fills
 
+    def _add_weights(self, d, n):
+        """The FFT length and noise weights of a chunk of n samples of d (with the margins)."""
+        nfft = fast_fft_length(n)  # e.g. chunks split at gaps have any length
+        key = (nfft, d.sampling_rate_hz, d.noise)  # the dict keeps the noise objects alive: no reused ids
+        if key not in self.weights:
+            self.weights[key] = d.noise.weights(nfft, d.sampling_rate_hz)
+        self.w.append(self.weights[key])
+        self.nfft.append(nfft)
+
     def _add_layout(self, d, det, pix, angle, offsets, pieces):
         """The pixels, angles, noise weights and offsets of the chunks `pieces` of d (first pass)."""
         params, dtype = self.params, self.dtype
@@ -2153,12 +2174,7 @@ class _ChunkBuilder:
         m = int(round(params.pad_s * fs))
         for a, b in pieces:
             n = b - a + 2 * m
-            nfft = fast_fft_length(n)  # e.g. chunks split at gaps have any length
-            key = (nfft, fs, d.noise)  # the dict keeps the noise objects alive: no reused ids
-            if key not in self.weights:
-                self.weights[key] = d.noise.weights(nfft, fs)
-            self.w.append(self.weights[key])
-            self.nfft.append(nfft)
+            self._add_weights(d, n)
             # 2a computed in float64, then stored as `dtype`; the margins of a
             # padded chunk carry no polarization (gamma = 0: intensity-only
             # virtual pixels), so only padded chunks need gamma per sample
@@ -2199,21 +2215,17 @@ def _make_maps(data, nside, coordinates, params, comm, nthreads, verbose, fit=No
     refills. `state` (a dict, in the refills): its "gls" is the GLS of the
     previous refill, reused (the same chunks and pixels) with the noise
     weights of this one, its preconditioner kept (only the speed of the
-    PCG), and it gets the GLS of this refill and the filled chunks ("tod",
-    "spans")."""
+    PCG), and it gets the GLS of this refill and, if it has the key "tod",
+    the filled chunks ("tod", "spans")."""
     settings = params._gls_settings(nside)
     nthreads = resolve_nthreads(nthreads)
     npix = 12 * nside * nside
     t0 = time.perf_counter()  # the time of each step, with verbose
-    old_gls = None
-    if state is not None and refill_maps is not None and fit is None and not any(isinstance(d, DetectorGroup) for d in data):
-        old_gls = state.get("gls")
+    old_gls = None if state is None else state.get("gls")
     chunks = _ChunkBuilder(nside, coordinates, params, comm, nthreads, fit, refill_maps, first_guess,
                            layout=old_gls is None)
-    items = {}
     for j, d in chunks.items(data):  # one detector (or group) at a time: only its pointings are in memory (but a batch)
         chunks.add_item(j, d)
-        items[j] = d
     reuse, cal = chunks.reuse, chunks.cal
     fill_iterations = None
     if params.gaps._conditional:
@@ -2235,18 +2247,9 @@ def _make_maps(data, nside, coordinates, params, comm, nthreads, verbose, fit=No
     elif old_gls is not None:
         gls = old_gls
         gls.timings = _Timings()
-        weights = []
-        for j, a, b in chunks.spans:
-            d = items[j]
-            fs = d.sampling_rate_hz
-            nfft = fast_fft_length(b - a + 2 * int(round(params.pad_s * fs)))
-            key = (nfft, fs, d.noise)
-            if key not in chunks.weights:
-                chunks.weights[key] = d.noise.weights(nfft, fs)
-            weights.append(chunks.weights[key])
-        if len(weights) != len(gls.weights) or any(len(w) != m // 2 + 1 for w, m in zip(weights, gls._nfft)):
+        if chunks.nfft != gls._nfft:
             raise RuntimeError("refills: the chunks changed between two refills")
-        gls.weights = weights
+        gls.weights = chunks.w
         gls._w32 = {}  # by id of the weights
     else:
         gls = GLS(
@@ -2285,10 +2288,9 @@ def _make_maps(data, nside, coordinates, params, comm, nthreads, verbose, fit=No
     m, info = gls.solve(tod_c, x0=x0, tol=tol, maxiter=params.maxiter, verbose=verbose, flags0=flags0, rtol=rtol, bb=bb)
     t3 = time.perf_counter()
     if state is not None:
-        # the filled chunks (with CalibrationParameters "ecm", the data of the fit of the gains), and the GLS
-        # of a refill: reused in the next one
-        state["tod"], state["spans"] = tod_c, chunks.spans
-        if refill_maps is not None and fit is None and not any(isinstance(d, DetectorGroup) for d in data):
+        if "tod" in state:  # CalibrationParameters "ecm": the data of the fit of the gains
+            state["tod"], state["spans"] = tod_c, chunks.spans
+        if refill_maps is not None:
             state["gls"] = gls
     if fit is not None:
         fit.x0 = m

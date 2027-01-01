@@ -816,7 +816,7 @@ def test_calibration_ecm():
     err = r.maps[:, good] - truth[:, good]
     err[0] -= err[0].mean()  # I monopole unconstrained with 1/f weights
     assert np.sqrt(np.mean(err**2)) < 1e-8 * truth[1:].std()
-    assert r.calibration_iterations == len(r.solve_iterations) and r.calibration.method == "ecm"
+    assert r.calibration_iterations == len(r.solve_iterations) - 1 and r.calibration.method == "ecm"
     # without the lambda step, a few iterations leave a much larger common error
     short = dataclasses.replace(params, gaps=dataclasses.replace(_ECM_GAPS, refill_iterations=10, refill_tol=None))
     lam = [make_maps(data, nside, coordinates="E", params=short,
@@ -828,6 +828,42 @@ def test_calibration_ecm():
                         params=dataclasses.replace(short, gaps=dataclasses.replace(short.gaps, first_guess=truth)),
                         calibration=CalibrationParameters(method="ecm", gain_period_s=np.inf))
     assert np.abs(np.array([x[0] for x in guessed.gains]) - true).max() < np.abs(np.array([x[0] for x in lam[0].gains]) - true).max()
+
+
+def test_calibration_ecm_returned_gains(monkeypatch):
+    """The gains returned are those of the returned maps, also far from convergence (then not converged)."""
+    from pysanepic import CalibrationParameters, mapmaker
+
+    data, _ = _ecm_data(16, 60_000, 10.0, [1.01, 0.99, 1.005, 0.995])
+    used, calibrated = [], mapmaker._ecm_data
+    monkeypatch.setattr(mapmaker, "_ecm_data", lambda d, g: used.append(g) or calibrated(d, g))
+    gaps = dataclasses.replace(_ECM_GAPS, refill_iterations=2, refill_tol=None)
+    res = make_maps(data, 16, coordinates="E", params=GLSParameters(chunk_s=1200.0, pad_s=300.0, gaps=gaps, tol=1e-15),
+                    calibration=CalibrationParameters(method="ecm", gain_period_s=np.inf))
+    assert [g[0] for g in res.gains] == used[-4:]
+    assert res.calibration_iterations == 2 and not res.converged
+
+
+def test_generator_keeps_one_pointing():
+    """With a generator, make_maps keeps the pointings of one DetectorData at a time."""
+    import weakref
+
+    rng = np.random.default_rng(0)
+    base = four_detectors(20_000, 10.0, rng, random_sky(rng, 16), 16)
+    refs, alive = [], []
+
+    def generate():
+        for d in base:
+            alive.append(sum(r() is not None for r in refs))
+            p = dataclasses.replace(d.pointing)
+            refs.append(weakref.ref(p))
+            d = dataclasses.replace(d, pointing=p)
+            del p
+            yield d
+            del d
+
+    make_maps(generate(), 16, coordinates="E", params=GLSParameters(chunk_s=500.0, maxiter=2))
+    assert max(alive) <= 1, alive
 
 
 def test_first_guess_known_gains():
@@ -860,6 +896,8 @@ def test_calibration_ecm_parameters():
         CalibrationParameters(method="ecm")
     with pytest.raises(ValueError, match="mask"):
         CalibrationParameters(method="ecm", gain_period_s=np.inf, mask=np.ones(12))
+    with pytest.raises(ValueError, match="gain_tol, n_iter"):
+        CalibrationParameters(method="ecm", gain_period_s=np.inf, gain_tol=1e-6, n_iter=5)
     with pytest.raises(ValueError, match="first_guess"):
         Gaps(margin_fill="conditional_mean", first_guess=np.zeros(12))
     nside, n, fs = 8, 12_000, 10.0

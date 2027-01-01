@@ -423,7 +423,7 @@ e.g. a dipole: its fills are then from the TOD minus $P m'$, so that they
 hold less sky signal; the next refills use the previous maps as before.
 
 `CalibrationParameters(method="ecm")` (C++ `-r`) fits one gain per
-detector inside the refills, an expectation conditional maximization: each
+`DetectorData` inside the refills, an expectation conditional maximization: each
 refill fills the missing samples with the gains of the previous one, solves
 the maps of the TOD calibrated by $1/g$, then fits the gains on the filled
 TOD, normalized by the orbital dipole (`DetectorData.dipole`, needed). With
@@ -432,7 +432,11 @@ common scale of the gains and of the maps follows each fit, which makes the
 absolute gain converge in far fewer refills. It needs
 `Gaps.refill_iterations`, `gain_period_s=np.inf`, and with flagged samples
 `Gaps(unknowns="offset", fill="conditional_mean")`; `MapResult.gains` has
-the gains and `calibration_iterations` the number of fits.
+the gains (those of the last maps) and `calibration_iterations` the number of
+fits. The gains need many more refills than the maps (tens, not two): set
+`refill_tol` and a large `refill_iterations`, and check
+`MapResult.converged`, which is `True` only if the last refill started with a
+residual (after one PCG iteration) ≤ `tol`.
 
 ```python
 gaps = Gaps(unknowns="offset", fill="conditional_mean", margin_fill="conditional_mean",

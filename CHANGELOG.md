@@ -15,13 +15,13 @@
   of iterations of the CG of the inpainting, as `Gaps.fill_tol` and
   `fill_maxiter`; defaults 1e-12 and 1000). (#106)
 - ECM calibration of the gains in the refills, as the C++ SANEPIC `-r`:
-  `CalibrationParameters(method="ecm")` (one gain per detector, normalized by
+  `CalibrationParameters(method="ecm")` (one gain per `DetectorData`, normalized by
   the orbital dipole, `lambda_step=True` for the step along the degeneracy of
   the gains and the maps, C++ `-x`), and `Gaps.first_guess`, the maps m'
   subtracted before the fills of the first solve (C++ `-V`). The refills now
   reuse the GLS of the previous one (only the noise weights change) and the
   preconditioner of the conditional fills uses fast FFT lengths: the same
-  maps within the tolerances, faster.
+  maps within the tolerances, faster. (#107)
 - Fewer products in the PCG, with the same maps within the tolerance: the
   true residual (float64) is recomputed after 10 iterations, then at intervals
   that double while the residual of the recursion has not drifted from it,
