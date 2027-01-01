@@ -157,6 +157,11 @@ template<class T> void list2array(list<T> l, T* a)
 using namespace std;
 
 
+// -Q, -U: tolerance and maximum of iterations of the CG of the inpainting (margins and flags),
+// as Gaps.fill_tol and Gaps.fill_maxiter of pysanepic
+static double inpaintTol = 1e-12;
+static long inpaintMaxIter = 1000;
+
 void usage(char *name)
 {
   cerr << "USAGE: " << name << ": Map-making" << endl << endl;
@@ -207,6 +212,8 @@ void usage(char *name)
   cerr << "-Y <factor>            With -y: in each global iteration (after the first map), the PCG stops as soon as its criterion is this factor below its value at the start of the iteration (or at -T); the first global iteration whose criterion at iter = 0 reaches -T is the last one, or whose criterion at iter = 0 is not 2 times below its value 20 global iterations before (stagnation); -y is then only a maximum" << endl;
   cerr << "-T <stop criterion>    The PCG stops when the squared residual relative to the first one is below the specified value. Default is 1e-15" << endl;
   cerr << "-t <max iterations>    Maximum number of PCG iterations. Default is 2000" << endl;
+  cerr << "-Q <tolerance>         With -q 2 or -G: the CG of the inpainting stops when its squared residual is below this value times that of its right-hand side. Default is 1e-12" << endl;
+  cerr << "-U <max iterations>    With -q 2 or -G: maximum number of iterations of the CG of the inpainting. Default is 1000" << endl;
   cerr << "-W <prior map>         With -q 2: the margins are the inpainting of d - P m', m' read from the maps given by this printf format (%s -> I, Q, U; full HEALPix RING maps of doubles, as written by SANEPIC), and the margin pixels are fixed to 0" << endl;
   cerr << "-V <first-guess map>   As -W, but m' (e.g. a first estimate of the dipole) is used only for the inpainting of the first PCG, and the margin pixels stay free (to be used with -y)" << endl;
   exit(1);
@@ -320,7 +327,7 @@ int main(int argc, char *argv[])
 
 
   // Parse command line options
-  while ( (retval = getopt(argc, argv, "F:Z:f:n:l:d:D:C:H:h:w:J:o:O:B:R:X:G:P:e:p:A:m:q:k:K:u:c:N:n:L:g:r:M:E:j:z:b:I:i:T:t:W:V:y:Y:S:x:")) != -1) {
+  while ( (retval = getopt(argc, argv, "F:Z:f:n:l:d:D:C:H:h:w:J:o:O:B:R:X:G:P:e:p:A:m:q:k:K:u:c:N:n:L:g:r:M:E:j:z:b:I:i:T:t:W:V:y:Y:S:x:Q:U:")) != -1) {
     switch (retval) {
     case 'F':
       dirfile = optarg;
@@ -452,6 +459,12 @@ int main(int argc, char *argv[])
       break;
     case 't':
       maxIter = atol(optarg);
+      break;
+    case 'Q':
+      inpaintTol = atof(optarg);
+      break;
+    case 'U':
+      inpaintMaxIter = atol(optarg);
       break;
     case 'W':
       priorMap = optarg;
@@ -938,7 +951,8 @@ if (marge || nfr){
               gs.push_back(marge+frStart[ifr]);
               gl.push_back(frLen[ifr]);
           }
-          long iter = inpaint_gaps(dinp, nsmarg, gs.data(), gl.data(), gs.size(), SpN_all + idet*nsmarg + idet*ndet*nsmarg);
+          long iter = inpaint_gaps(dinp, nsmarg, gs.data(), gl.data(), gs.size(), SpN_all + idet*nsmarg + idet*ndet*nsmarg,
+                                 inpaintTol, inpaintMaxIter);
           if (iter < 0)
               printf("WARNING: inpainting of the margins/flags not converged, det %s, segment %ld\n", bolo.c_str(), iseg);
           if (resid){
@@ -3442,13 +3456,6 @@ void fmodelTC(double *pp, long ns, fftw_complex *Fu){
 
 
 
-// The margin pixels come after the seen HEALPix pixels in the compressed numbering:
-// global compressed index >= nfirstedge (= npix - enpixvirt). ii + ipixmin is the
-// global index of the local (submap) index ii.
-//// EM iteration of the inpainting (-y): the data of each segment and detector are read back
-//// from their FFT (fdatas0, margins included), the margins are inpainted from d - P m'
-//// (Eq. 12 with m' = map, in the compressed pixels) and the data FFT again; the segment
-//// itself is unchanged
 // -r, Eq. (gain): for each (segment, detector) of this process, zeta = s~^t N^-1 (y; E[x]) and gamma =
 // s~^t N^-1 s~ (added to zeta[idet + iseg*ndet], gamma[...], iseg global), with s~ = P m + o on the observed
 // samples and 0 in the margins and the flagged samples, and (y; E[x]) = g' (z + o~), z the data in memory
@@ -3562,6 +3569,10 @@ void em_apply_gains(fftw_complex *fdatas0, const double *orbt, const double *gol
 }
 
 
+//// EM iteration of the inpainting (-y): the data of each segment and detector are read back
+//// from their FFT (fdatas0, margins included), the margins are inpainted from d - P m'
+//// (Eq. 12 with m' = map, in the compressed pixels) and the data FFT again; the segment
+//// itself is unchanged
 void em_refill_margins(fftw_complex *fdatas0, double *map, long *datatopix, long *indpix, double *psip,
 		       long npix, long ns, long marge, long ndet, long nseg, long iseg_min,
 		       unsigned char *segon, long lnr, double *SpN_all, bool polar, double *polardet,
@@ -3599,7 +3610,8 @@ void em_refill_margins(fftw_complex *fdatas0, double *map, long *datatopix, long
         gs.push_back(marge+frStart[ifr]);
         gl.push_back(frLen[ifr]);
       }
-      long iter = inpaint_gaps(pm, nsmarg, gs.data(), gl.data(), gs.size(), SpN_all + idet*nsmarg + idet*ndet*nsmarg);
+      long iter = inpaint_gaps(pm, nsmarg, gs.data(), gl.data(), gs.size(), SpN_all + idet*nsmarg + idet*ndet*nsmarg,
+                                 inpaintTol, inpaintMaxIter);
       if (iter < 0)
         printf("WARNING: inpainting of the margins/flags not converged, det %ld, segment %ld\n", idet, iseg+iseg_min);
       for (size_t ig=0;ig<gs.size();ig++)
@@ -3634,6 +3646,9 @@ void ReadFlags(unsigned char *flags, const char *filename, long imin, long imax)
   fclose(fp);
 }
 
+// The margin pixels come after the seen HEALPix pixels in the compressed numbering:
+// global compressed index >= nfirstedge (= npix - enpixvirt). ii + ipixmin is the
+// global index of the local (submap) index ii.
 void forceEdgePixZero(double *PNdtot, long nsmpix, long ipixmin, long nfirstedge, bool polar, bool GalBP){
     for (long ii=0;ii<nsmpix;ii++)
         if (ii + ipixmin >= nfirstedge){

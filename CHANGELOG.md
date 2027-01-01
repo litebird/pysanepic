@@ -6,12 +6,14 @@
   refills (was 5): the residual after one PCG iteration is not 2 times below
   that of 20 refills earlier. On one year of data with flags and the orbital
   dipole, it drops by ~20 every 5 refills, by only 6-10 near 1e-15, and 5
-  refills stopped runs that were still converging.
+  refills stopped runs that were still converging. (#106)
 - The C++ SANEPIC has the same rule in `-Y`, and new options: `-o`
   (subtraction of the orbital dipole), `-r` (ECM fit of one gain per
-  detector, normalized by the orbital dipole), `-x` (step along the
-  degeneracy of the gains and the maps) and `-V` (maps subtracted before the
-  inpainting of the first iteration).
+  segment, or per detector with `-R 1`, normalized by the orbital dipole), `-x` (step along the
+  degeneracy of the gains and the maps), `-V` (maps subtracted before the
+  inpainting of the first iteration), and `-Q` / `-U` (tolerance and maximum
+  of iterations of the CG of the inpainting, as `Gaps.fill_tol` and
+  `fill_maxiter`; defaults 1e-12 and 1000). (#106)
 - ECM calibration of the gains in the refills, as the C++ SANEPIC `-r`:
   `CalibrationParameters(method="ecm")` (one gain per detector, normalized by
   the orbital dipole, `lambda_step=True` for the step along the degeneracy of
@@ -20,6 +22,28 @@
   reuse the GLS of the previous one (only the noise weights change) and the
   preconditioner of the conditional fills uses fast FFT lengths: the same
   maps within the tolerances, faster.
+- Fewer products in the PCG, with the same maps within the tolerance: the
+  true residual (float64) is recomputed after 10 iterations, then at intervals
+  that double while the residual of the recursion has not drifted from it,
+  instead of every 10; a warm start with a
+  known norm(b)^2 (the calibration iterations that reuse the GLS, the refills
+  of the gaps) and nonzero prior means cost no product of their own. The
+  calibration iterations that reuse the GLS keep the preconditioner of the
+  template amplitudes (`GLS.set_templates(reuse_diagonal=True)`). (#105)
+
+## 0.7.1 (2026-12-31)
+
+- **Breaking**: `GLSParameters.pol` is replaced by `stokes`, the maps to solve
+  for: `pol=True` is `stokes="IQU"` (default), `pol=False` is `stokes="I"`
+  (also in lower case). The former name is removed, without an alias. (#103)
+- Q/U-only maps for data with a rotating HWP: `GLSParameters(stokes="QU")` with
+  the new noise model `HighPassNoise`, whose weights are zero below a cutoff
+  between the frequencies of the intensity and those of the polarization. The
+  intensity (also its structure below the pixel size), the dipole and the 1/f
+  noise are removed without being modelled; I is not solved. After the idea of
+  Sohn et al. 2026 (arXiv:2606.31720). Low-level `GLS`: `solve_i=False` and
+  `flag_preconditioner="dense"`, the exact inverse of the block of N^-1 of each
+  run of up to 1024 flagged samples. (#103)
 
 ## 0.7.0 (2026-12-31)
 

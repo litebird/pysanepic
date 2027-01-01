@@ -809,6 +809,12 @@ def _masked_rows(sums, mask, out):
 # fixed number of blocks: the same result with any number of threads.
 _DOT_BLOCKS = 256
 
+# The largest norm(r - (b - A x))^2 / norm(b - A x)^2, r being the residual of
+# the PCG recursion, for which the true residual is recomputed less often: 1e-9
+# or less with float32 FFTs in solves that converge without it, 1e-6 or more in
+# one that needs it every 10 steps (tests/test_qu_only.py, test_flags).
+_DRIFT = 1e-7
+
 
 @numba.njit(parallel=True, cache=True)
 def _block_dots(a, b, nb):
@@ -1471,7 +1477,7 @@ class GLS:
         is in `full_maps_info`. Without MPI, or with one rank per node,
         "rank". With MPI the map read by P is shared by the ranks of a node
         in every mode.
-    flag_preconditioner : "sine" (default) or "diagonal"
+    flag_preconditioner : "sine" (default), "diagonal" or "dense"
         Preconditioner of the flag unknowns (negative `pix`, outside
         `polynomials`): for each run of more than 32 samples with one
         unknown each, used by no other sample of the chunk, the inverse of its block of N^-1 approximated with the
@@ -1482,7 +1488,11 @@ class GLS:
         (16 detectors, one year, gain mask) the same iterations in the first
         solve at ~2.8 s per iteration more, and 18 iterations instead of 30
         in the next one started from its flag unknowns (flags0), whose
-        start is better too (job 23501851).
+        start is better too (job 23501851). "dense": for the runs of 2 to
+        1024 samples the inverse of their block of N^-1, computed once per
+        length and weights (n^2 products per run and iteration): for weights
+        that vanish in a band of frequencies (HighPassNoise), where the others
+        need thousands of iterations; the longer runs keep the diagonal.
     nthreads : int or None
         Threads per process (FFTs, numba); None: OMP_NUM_THREADS, else 1.
     pol_angles : (angle2, gamma) or None
@@ -1533,8 +1543,9 @@ class GLS:
     fft_dtype : np.float64 (default) or np.float32
         Precision of the FFTs applying N^-1 to the search directions; float32
         is ~45% faster on G100 (relative error ~3e-7). The right-hand side and
-        the true residual, recomputed every `recompute_every` iterations and
-        at convergence, always use float64, so the solution is still
+        the true residual, recomputed after `recompute_every` iterations,
+        then at intervals that double as long as it differs little from the
+        residual of the PCG recursion, and at convergence, always use float64, so the solution is still
         controlled in double precision.
     common_modes : list of (chunks, coupling, mode_psd), or None
         Noise correlated between the chunks `chunks` (indices of chunks with
@@ -1612,13 +1623,20 @@ class GLS:
         use discrete orthonormal polynomials spanning the same space, instead
         of ill-conditioned sampled Legendre columns; no dense basis is stored.
         make_maps passes them for Gaps(unknowns=Polynomial(...)).
+    solve_i : bool
+        False: I is not an unknown, the maps have Q and U only (I is 0, not
+        in the mask), in the same pixels as with True. The intensity stays in
+        the TOD: the weights must be ~0 at its frequencies (see
+        pysanepic.HighPassNoise), which with a rotating HWP are below those
+        of the polarization. Not with offsets or coarse; "jacobi" is then the
+        exact diagonal of Q and U.
     """
 
     @abort_on_error
-    def __init__(self, pix, psi, weights, pol_efficiency=None, min_pol_hits=4, min_pol_rcond=1e-2, preconditioner="block", comm=None, nthreads=None, angle_dtype=np.float32, pol_angles=None, overwrite_pix=False, fft_lengths=None, fft_dtype=np.float64, common_modes=None, coarse=None, templates=None, shared_templates=None, shared_groups=None, template_dtype=np.float32, polynomials=None, prior=None, shared_prior=None, offsets=None, min_grad_hits=8, min_grad_rcond=1e-2, subpixel_order=None, min_hess_hits=20, min_hess_rcond=1e-2, full_maps="rank", flag_preconditioner="sine"):
+    def __init__(self, pix, psi, weights, pol_efficiency=None, min_pol_hits=4, min_pol_rcond=1e-2, preconditioner="block", comm=None, nthreads=None, angle_dtype=np.float32, pol_angles=None, overwrite_pix=False, fft_lengths=None, fft_dtype=np.float64, common_modes=None, coarse=None, templates=None, shared_templates=None, shared_groups=None, template_dtype=np.float32, polynomials=None, prior=None, shared_prior=None, offsets=None, min_grad_hits=8, min_grad_rcond=1e-2, subpixel_order=None, min_hess_hits=20, min_hess_rcond=1e-2, full_maps="rank", flag_preconditioner="sine", solve_i=True):
         self.comm = comm
-        if flag_preconditioner not in ("diagonal", "sine"):
-            raise ValueError(f"GLS.flag_preconditioner must be 'sine' or 'diagonal', not {flag_preconditioner!r}")
+        if flag_preconditioner not in ("diagonal", "sine", "dense"):
+            raise ValueError(f"GLS.flag_preconditioner must be 'sine', 'diagonal' or 'dense', not {flag_preconditioner!r}")
         if full_maps not in ("node", "rank"):
             raise ValueError(f"GLS.full_maps must be 'node' or 'rank', not {full_maps!r}")
         self.timings = tm = _Timings()  # seconds of the phases of the setup (see _Timings)
@@ -1671,7 +1689,7 @@ class GLS:
         self.nobs = nobs if comm is None else max(comm.allgather(nobs))
         # flagged samples: labels nobs, nobs + 1, ... of unknowns local to this rank
         self.nflag = 0
-        sine_runs = []  # (chunk, first unknown, length) of the long runs, flag_preconditioner="sine"
+        sine_runs, dense_runs = [], []  # (chunk, first unknown, length) of the runs, by flag_preconditioner
         self._cuts = [np.empty((0, 4), np.int64) for _ in self.ip]
         for k, p in enumerate(self.ip):
             neg = (p < 0) & (p != NO_UNKNOWNS)  # NO_UNKNOWNS: no unknown at all
@@ -1709,6 +1727,8 @@ class GLS:
                 labels, unknown = np.unique(p[flagged], return_inverse=True)
                 if flag_preconditioner == "sine":
                     sine_runs.extend((k, self.nflag + lo, n) for lo, n in _unknown_runs(flagged, unknown))
+                elif flag_preconditioner == "dense":
+                    dense_runs.extend((k, self.nflag + lo, n) for lo, n in _unknown_runs(flagged, unknown, 2) if n <= 1024)
                 p[flagged] = self.nobs + self.nflag + unknown
                 self.nflag += labels.size
             self.ip[k] = p
@@ -1718,6 +1738,7 @@ class GLS:
         self._shgroups = [np.asarray(g, dtype=np.int64) for g in shared_groups or []]
         self._locprec = np.zeros(self.nflag)  # diagonal of P^T N^-1 P of each unknown, then inverted
         self._sine = self._sine_preconditioner(sine_runs) if sine_runs else None
+        self._dense = self._dense_preconditioner(dense_runs)
         self.pol = psi is not None or pol_angles is not None
         if subpixel_order is None:
             subpixel_order = 0 if offsets is None else 1
@@ -1726,6 +1747,9 @@ class GLS:
         if subpixel_order and offsets is None:
             raise ValueError("GLS: subpixel_order >= 1 needs offsets")
         self.grad = subpixel_order  # order of the sub-pixel terms
+        self.solve_i = solve_i
+        if not solve_i and (not self.pol or subpixel_order or coarse is not None):
+            raise ValueError("GLS: solve_i=False needs polarization angles, and no sub-pixel terms nor coarse level (they are of I)")
         self.npol = 3 if self.pol else 1  # I/Q/U or I, then the gradient Ix, Iy and the Hessian with offsets
         self.ncomp = self.npol + (0, 2, 5)[self.grad]
         self._ncov = 1 + self.ncomp * (self.ncomp + 1) // 2  # columns of the coverage (see _coverage)
@@ -1793,6 +1817,8 @@ class GLS:
                 self.mask[g + 2 :] &= self.hits >= max(min_hess_hits, 6)
                 if min_hess_rcond > 0:
                     self.mask[g + 2 :] &= self._rcond(cov, [0, *range(g, g + 5)], self.mask[g + 2], scaled=True) >= min_hess_rcond
+        if not solve_i:  # after the Q/U mask: the same pixels as with I
+            self.mask[0] = False
         self._cov = cov  # this rank's pixels, kept for binned
         tm.mark("mask")
 
@@ -1815,7 +1841,8 @@ class GLS:
         self._solved = None  # the full Q/U mask, for the templates
         tm.mark("blocks")
         self.set_templates(templates, shared_templates, prior, shared_prior)  # its phases in tm
-        bad = int(np.any(blocks[self.mask[0], 0] <= 0))
+        first = 0 if solve_i else 1  # the first component solved, and its diagonal in the triangle of the blocks
+        bad = int(np.any(blocks[self.mask[first], first * self.ncomp] <= 0))
         if (bad if comm is None else comm.allreduce(bad)) > 0:
             raise ValueError("Preconditioner has non-positive elements: check noise weights")
         self._set_preconditioner(blocks, preconditioner)
@@ -1840,11 +1867,16 @@ class GLS:
         return node, f"{'node' if node else 'rank'} ({full_maps}{'' if several else ', one rank per node'})"
 
     @abort_on_error
-    def set_templates(self, templates=None, shared_templates=None, prior=None, shared_prior=None):
+    def set_templates(self, templates=None, shared_templates=None, prior=None, shared_prior=None, reuse_diagonal=False):
         """Set (or replace) `templates`, `shared_templates` and their priors
         (see the class), keeping the rest of the setup: pixels,
         preconditioner, coarse level. Collective with MPI. The constraints
-        `shared_groups` are kept."""
+        `shared_groups` are kept. reuse_diagonal: keep also the preconditioner
+        of the amplitudes, the inverse diagonal of T^T N^-1 T of the previous
+        templates, for templates that change little (the calibration
+        iterations): it affects the PCG iterations only, not the solution. It is
+        computed again if the number of amplitudes has changed or some had
+        no preconditioner (templates that were 0)."""
         # local amplitudes after the unknowns of flagged samples, then (on rank 0
         # only) the shared ones
         prior, shared_prior = self._check_prior(prior, "prior"), self._check_prior(shared_prior, "shared_prior")
@@ -1871,6 +1903,11 @@ class GLS:
                                     if not everywhere and np.any(v[bad] != 0) else v, lab)
                                    for (v, lab), everywhere in zip(tmpl, kp)]
         self.timings.mark("templates: Q/U mask")
+        if reuse_diagonal:
+            amps = self._locprec[self.nflag :]
+            changed = int(amps.size != self.namp + self._nsh_loc or not np.all(amps > 0))
+            if (changed if comm is None else comm.allreduce(changed)) == 0:  # on every rank
+                return
         diag = self._template_diag(self._shared, self.nshared)
         self.timings.mark("templates: shared diagonal")
         diag = (diag if comm is None else comm.allreduce(diag)) + self._shprior[0]
@@ -2161,7 +2198,8 @@ class GLS:
         diag = blocks[:, [j * self.ncomp - j * (j - 1) // 2 for j in range(self.ncomp)]].T  # (ncomp, nloc)
         if kind == "jacobi" or self.ncomp == 1:
             inv = np.divide(1.0, diag, out=np.zeros_like(diag), where=self.mask)
-            inv[1 : self.npol] = 2.0 * inv[0]  # SANEPIC's Q/U
+            if self.solve_i:
+                inv[1 : self.npol] = 2.0 * inv[0]  # SANEPIC's Q/U
             self.precond = inv * self.mask
             return
         # Invert the block of the solved components; where it is ill-conditioned
@@ -2174,9 +2212,10 @@ class GLS:
         det, inv = np.empty(len(M)), np.empty_like(M)
         with numba_threads(self.nthreads):
             _det_inv(M, det, inv)
-        good = self.mask[0] & (det > 1e-12 * d.prod(axis=1))
+        solved = self.mask.any(axis=0)
+        good = solved & (det > 1e-12 * d.prod(axis=1))
         self.precond = np.where(good[:, None, None], inv, 0.0)
-        bad = self.mask[0] & ~good
+        bad = solved & ~good
         self.precond[bad] = np.eye(self.ncomp) / d[bad][:, None, :]
         self.precond *= self.mask.T[:, :, None] & self.mask.T[:, None, :]
 
@@ -2410,12 +2449,13 @@ class GLS:
 
     def _apply(self, v=None, tod=None, exact=False, prior=True, out=None):
         """P^T N^-1 P v (+ the precisions of the priors times v, unless not
-        `prior`) or P^T N^-1 tod (without the priors), one chunk at a time. v and the result
+        `prior`), P^T N^-1 tod or, with both, P^T N^-1 (tod - P v) (without the
+        priors), one chunk at a time. v and the result
         are flat PCG vectors: this rank's pixels (ncomp, nloc) raveled, then the
         unknowns of its flagged samples. FFTs in float32 only for P^T N^-1 P v
         with fft_dtype=np.float32 and not `exact`. The result is `out` if given
         (a PCG vector, not v)."""
-        single = self._single and v is not None and not exact
+        single = self._single and tod is None and not exact
         a = self._nsky + self.nflag + self.namp
         out = np.empty(a + self._nsh_loc) if out is None else out
         self._locbuf = out[self._nsky : a]  # the unknowns of this rank, summed in place
@@ -2466,7 +2506,7 @@ class GLS:
             buf.finish()
             sh = self._shbuf if self.comm is None or not self.nshared else self.comm.allreduce(self._shbuf)
             sums = buf.local()
-        if v is not None and prior:  # precision * v
+        if tod is None and prior:  # precision * v
             self._locbuf[self.nflag :] += self._prior[0] * loc[self.nflag : self.nflag + self.namp]
             sh = sh + self._shprior[0] * self._shv
         with numba_threads(self.nthreads):
@@ -2594,15 +2634,16 @@ class GLS:
                 self._tm[f"of which workers (thread-s): {name}"] = self._tm.get(f"of which workers (thread-s): {name}", 0.0) + dt
 
     def _chunk_tod(self, k, v, tod, loc, c2, s2, pol, slot=None):
-        """P v, or the chunk TOD (every sample used); with a chunk worker's
-        `slot`, in its buffer and single-threaded."""
+        """P v, the chunk TOD (every sample used) or, with both, the TOD - P v;
+        with a chunk worker's `slot`, in its buffer and single-threaded."""
         ip = self.ip[k]
-        if v is None:
-            t = np.asarray(tod[k], dtype=float)
-            if not np.isfinite(t).all():
+        if tod is not None:
+            d = np.asarray(tod[k], dtype=float)
+            if not np.isfinite(d).all():
                 raise ValueError(f"the TOD of chunk {k} is not finite: every sample is used (set flagged samples, "
                                  "e.g. to 0)")
-            return t
+            if v is None:
+                return d
         t = np.empty(ip.size) if slot is None else slot["t"][: ip.size]
         (_project if slot is None else _project_1)(ip, self._full, c2, s2, pol, *self._grad_arrays(k), loc, t)
         if self._cuts[k].size:
@@ -2617,6 +2658,8 @@ class GLS:
             t0 = time.perf_counter()
             _template_add(t, values, labels, self._shv, serial)
             _tick(times, "T a", "shared", values, labels, t0)
+        if tod is not None:
+            np.subtract(d, t, out=t)
         return t
 
     def _apply_group(self, chunks, U, M, v, tod, loc, buf):
@@ -2683,6 +2726,26 @@ class GLS:
             load[j] += out[i][2].size
         return groups
 
+    def _dense_preconditioner(self, runs):
+        """The "dense" preconditioner of the runs (chunk, first unknown,
+        length): [(unknowns (runs, n), inverse of the n x n block of N^-1)],
+        one entry per length and weights array. The eigenvalues of the block are
+        floored above the rounding of the FFTs: with weights that vanish in a
+        band some are 0 to rounding (modes of the run that N^-1 does not see)."""
+        buckets, rows = {}, {}
+        for k, first, n in runs:
+            buckets.setdefault((id(self.weights[k]), self._nfft[k], n), (k, []))[1].append(first)
+        out = []
+        for (w, m, n), (k, firsts) in buckets.items():
+            if (w, m) not in rows:  # of the circulant N^-1
+                rows[w, m] = ducc0.fft.c2r(np.asarray(self.weights[k], dtype=complex), lastsize=m, forward=False,
+                                           inorm=2, nthreads=self.nthreads)[:1024].copy()
+            i = np.arange(n)
+            vals, vecs = np.linalg.eigh(rows[w, m][np.abs(i[:, None] - i)])
+            vals = np.maximum(vals, vals[-1] * (1e-7 if self._single else 1e-12))
+            out.append((np.array(firsts)[:, None] + i, (vecs / vals) @ vecs.T))
+        return out
+
     def _apply_sine(self, r, z):
         """z of the long flagged runs = S diag(1 / w) S r (see _sine_preconditioner), in threads."""
 
@@ -2711,6 +2774,8 @@ class GLS:
             _mul(z[self._nsky :], r[self._nsky :], self._locprec)
             if self._sine is not None:
                 self._apply_sine(r[self._nsky : self._nsky + self.nflag], z[self._nsky : self._nsky + self.nflag])
+            for idx, inv in self._dense:
+                z[self._nsky + idx] = r[self._nsky + idx] @ inv
             if self._nsh_loc:
                 self._project_shared(z[len(z) - self._nsh_loc :])
             if self._einv is not None:
@@ -2745,7 +2810,7 @@ class GLS:
         start ("converged" stays norm(r)^2 / norm(b)^2 <= tol). bb: the
         norm(b)^2 the residuals are divided by, instead of that of this b
         (the refills of make_maps use that of their first solve); info["bb"]
-        is the one used.
+        is the one used. With bb, a start (x0, flags0) costs no product.
         x0: optional starting map (ncomp, nobs), or of another number of pixels (the first
         ones in common are used, the others start at 0). Returns (map (ncomp, nobs) on
         every rank, info dict) with "iterations", "converged", "residuals"
@@ -2777,30 +2842,38 @@ class GLS:
             print("template entries of rank 0 (entries, samples): "
                   + ("; ".join(f"{k}: {e}, {n}" for k, (e, n) in entries.items()) or "none")
                   + f"; {len(self.ip)} chunks, {sum(ip.size for ip in self.ip)} samples", flush=True)
-        b = self._apply(tod=_chunks(tod))
         # the deviations from the means of the priors, x = xp + x': A x' = b + precision * mean - A xp
         a0 = self._nsky + self.nflag
         shared_mean = self._project_shared(self._shprior[1].copy()) if self._nsh_loc else np.empty(0)
         mean = np.concatenate([self._prior[1], shared_mean])
-        shifted = int(np.any(mean))
-        if (shifted if self.comm is None else self.comm.allreduce(shifted)) > 0:
-            xp = np.zeros_like(b)
-            xp[a0:] = mean
-            b -= self._apply(xp, exact=True, prior=False)  # the TOD minus the templates at the means
-            if self._nsh_loc:  # the part of the means out of the constraints
-                b[a0 + self.namp :] += self._project_shared(self._shprior[0] * (self._shprior[1] - shared_mean))
-            del xp  # only the amplitude means are needed during the PCG
-        x = np.zeros_like(b)
+        x = np.zeros(a0 + mean.size)
         if x0 is not None:
             start = x0[:, self.lo : self.hi]  # fewer pixels than nobs: the others start at 0
             n = start.shape[1]
             x[: self._nsky].reshape(self.ncomp, self.nloc)[:, :n] = start * self.mask[:, :n]
-        warm = flags0 is not None and self.nflag > 0  # local: _pcg makes start collective
-        if warm:
-            x[self._nsky : self._nsky + self.nflag] = flags0
-        x, it, history, bb = self._pcg(b, x, x0 is not None or warm, tol, maxiter, recompute_every, verbose, rtol, bb)
+        if flags0 is not None:
+            x[self._nsky : a0] = flags0
+        where = np.array([np.any(mean), x0 is not None or (flags0 is not None and self.nflag > 0)], dtype=int)
+        shifted, warm = (where if self.comm is None else self.comm.allreduce(where)) > 0  # on any rank: collective
+        # With bb given, a warm start does not need b: the PCG solves for the correction e = x' - x,
+        # A e = b - A x, from 0. Its right-hand side, as that of the deviations, is one product
+        # P^T N^-1 (d - P v), v being x and the means (the amplitudes of x are 0: no term of the priors)
+        correction = bool(warm and bb is not None)
+        v = None
+        if correction or shifted:
+            v = x.copy() if correction else np.zeros_like(x)
+            v[a0:] = mean
+        b = self._apply(v, tod=_chunks(tod), prior=False)
+        del v
+        if shifted and self._nsh_loc:  # the part of the means out of the constraints
+            b[a0 + self.namp :] += self._project_shared(self._shprior[0] * (self._shprior[1] - shared_mean))
+        if correction:
+            e, it, history, bb = self._pcg(b, np.zeros_like(b), False, tol, maxiter, recompute_every, verbose, rtol, bb)
+            x += e
+            del e
+        else:
+            x, it, history, bb = self._pcg(b, x, warm, tol, maxiter, recompute_every, verbose, rtol, bb)
         x[a0:] += mean
-        a0 = self._nsky + self.nflag
         shared = x[len(x) - self._nsh_loc :].copy() if self._root else None
         info = {"iterations": it, "converged": history[-1] <= tol, "residuals": np.array(history), "bb": bb,
                 "amplitudes": x[a0 : a0 + self.namp].copy(),
@@ -2885,17 +2958,25 @@ class GLS:
                 print(f"iter    0  |r|^2/|b|^2 = {history[-1]:.3e}  blocks {blocks}", flush=True)
 
         it, q = 0, None
+        # The true residual costs a product (~1.5 of those in float32): after recompute_every steps, then
+        # at intervals that double while the residual of the recursion has not drifted from it. A fixed longer
+        # interval is not safe: badly conditioned solves with float32 FFTs diverge from it within 20 steps
+        interval = check = recompute_every
         t = time.perf_counter()
         while it < maxiter and history[-1] > stop:
             q = self._apply(d, out=q)
             alpha = delta / self._dot(d, q)
             alphas.append(alpha)
             _axpy(x, alpha, d)
-            true_residual = (it + 1) % recompute_every == 0  # after every recompute_every-th step
+            _axpy(r, -alpha, q)
+            true_residual = it + 1 == check
             if true_residual:
-                r = b - self._apply(x, exact=True, out=q)  # true residual, avoids drift
-            else:
-                _axpy(r, -alpha, q)
+                true = b - self._apply(x, exact=True, out=q)
+                _axpy(r, -1.0, true)
+                drift, r = self._dot(r, r), true
+                interval = 2 * interval if drift <= _DRIFT * self._dot(r, r) else recompute_every
+                check += interval
+                del true
             z = self._precond_flat(r, out=z)
             delta_new = self._dot(r, z)
             betas.append(delta_new / delta)
@@ -2911,6 +2992,7 @@ class GLS:
                 z = self._precond_flat(r, out=z)
                 d = z.copy()
                 delta = self._dot(r, z)
+                interval, check = recompute_every, it + recompute_every
                 if talk:
                     print(f"restart at iteration {it}: {_ritz_summary(alphas, betas)}", flush=True)
                 alphas, betas = [], []
@@ -2953,7 +3035,8 @@ class GLS:
         weight > 0 per chunk of this rank (e.g. the same weight for the
         detectors of a pair). I only where Q/U are not solved (no gradient
         where it is not), 0 where not observed; flagged samples are not
-        used. Collective with MPI."""
+        used. With solve_i=False, Q/U only, still fitted together with I.
+        Collective with MPI."""
         tod = _chunks(tod)
         if isinstance(weights, str):
             if weights not in ("equal", "noise"):
@@ -2976,15 +3059,21 @@ class GLS:
                 self._pt(rhs, k, t, c2, s2, pol, flag)
         rhs = rhs.local()
         out = np.zeros((self.ncomp, self.nloc))
-        i_only = self.mask[0] & ~self.mask[1:].any(axis=0)
+        mask = self.mask
+        if not self.solve_i:
+            mask = mask.copy()
+            mask[0] = mask[1]
+        i_only = mask[0] & ~mask[1:].any(axis=0)
         out[0, i_only] = rhs[i_only, 0] / cov[i_only, 0]
-        more = self.mask[0] & ~i_only
+        more = mask[0] & ~i_only
         if more.any():  # the solved components only: the others as identity rows
             M = self._white(cov, more)
-            off = ~self.mask[:, more].T
+            off = ~mask[:, more].T
             M[off[:, :, None] | off[:, None, :]] = 0.0
             M[off[:, :, None] & np.eye(self.ncomp, dtype=bool)] = 1.0
             out[:, more] = np.linalg.solve(M, np.where(off, 0.0, rhs[more])[..., None])[..., 0].T
+        if not self.solve_i:
+            out[0] = 0.0
         return self.full(out)
 
     def to_healpix(self, m, nside, fill=np.nan):

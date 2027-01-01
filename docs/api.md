@@ -20,6 +20,9 @@
 .. autoclass:: pysanepic.TabulatedNoise
    :members: weights
 
+.. autoclass:: pysanepic.HighPassNoise
+   :members: weights
+
 .. autoclass:: pysanepic.DetectorGroup
    :no-members:
 

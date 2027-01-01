@@ -289,14 +289,14 @@ def _flag_runs(f):
     return edges[0::2], edges[1::2]
 
 
-def _chunk_labels(gaps, pix, flagged, masked, m, fs, refilling, virtual):
+def _chunk_labels(gaps, pix, flagged, masked, m, fs, refilling, virtual, margin_samples=False):
     """The GLS labels of a chunk of n samples with m margins on each side
     (n + 2m) and its polynomial runs ((r, 3) array of (start, stop, ncoeff)
     in the padded chunk, or None). `pix`: its int32 pixels (n,), modified;
     `flagged`: its flagged samples, or None; `masked`: its samples out of
     the calibration masks (one unknown each, unless flagged), or None;
     `virtual`: the labels of the offsets of the two margins, or None (no
-    unknowns)."""
+    unknowns); `margin_samples`: instead, one unknown per sample of the margins."""
     runs = None
     low = 0  # the lowest negative label used
     if flagged is not None and flagged.any():
@@ -316,9 +316,14 @@ def _chunk_labels(gaps, pix, flagged, masked, m, fs, refilling, virtual):
     if masked is not None:
         own = masked if flagged is None else masked & ~flagged
         if own.any():
-            pix[own] = np.arange(low - 1, low - 1 - int(own.sum()), -1, dtype=np.int32)
+            n = int(own.sum())
+            pix[own] = np.arange(low - 1, low - 1 - n, -1, dtype=np.int32)
+            low -= n
     if m == 0:
         return pix, runs
+    if margin_samples:
+        own = np.arange(low - 1, low - 1 - 2 * m, -1, dtype=np.int32)
+        return np.concatenate([own[:m], pix, own[m:]]), runs
     left, right = (NO_UNKNOWNS, NO_UNKNOWNS) if virtual is None else virtual
     return np.concatenate([np.full(m, left, np.int32), pix, np.full(m, right, np.int32)]), runs
 

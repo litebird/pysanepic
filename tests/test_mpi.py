@@ -64,6 +64,32 @@ def test_make_maps_mpi_padding():
         assert np.abs(res.maps[seen] - ref.maps[seen]).max() < 1e-8 * np.abs(ref.maps[seen]).max()
 
 
+def test_qu_only_mpi():
+    """Q/U-only maps with flagged samples, thirds of the TOD on different ranks: the serial result."""
+    import healpy as hp
+
+    from pysanepic import DetectorData, make_maps
+    from test_qu_only import NOISE, NSIDE as nside, PARAMS, FHWP, FS, N, intensity, pointing
+
+    comm = MPI.COMM_WORLD
+    p, v = pointing()
+    flags = np.zeros(N, bool)
+    flags[5000:5100] = flags[90_000:90_020] = True
+    chi, tod = 2 * np.pi * FHWP * np.arange(N) / FS, np.where(flags, np.nan, intensity(p, v))
+    tod += 1e-6 * np.cos(2 * p.psi + 4 * chi)
+    data = [DetectorData(tod=tod[sl], flags=flags[sl], hwp_angle=chi[sl], sampling_rate_hz=FS, noise=NOISE, name="a",
+                         pointing=dataclasses.replace(p, theta=p.theta[sl], phi=p.phi[sl], psi=p.psi[sl]))
+            for sl in (slice(q, q + N // 3) for q in range(0, N, N // 3))]
+    for full_maps in ("rank", "node"):
+        kw = dict(coordinates="E", params=dataclasses.replace(PARAMS, tol=1e-18, full_maps=full_maps))
+        res = make_maps(data[comm.rank :: comm.size], nside, comm=comm, **kw)
+        ref = make_maps(data, nside, **kw)
+        assert np.array_equal(res.hit_map, ref.hit_map)
+        seen = ref.maps != hp.UNSEEN
+        assert np.array_equal(res.maps != hp.UNSEEN, seen) and not seen[0].any() and seen[1].any()
+        assert np.abs(res.maps[seen] - ref.maps[seen]).max() < 1e-12
+
+
 def test_flag_refills_mpi():
     """Runs of flagged samples and margins filled with their conditional mean,
     with refills (refill_iterations, then refill_tol), halves of each
@@ -163,19 +189,19 @@ def test_calibration_mpi():
 
 def test_calibration_ecm_mpi():
     """CalibrationParameters(method="ecm") with the detectors split across ranks (one rank without data):
-    the serial gains and maps (the lambda step sums over all the ranks). Without flagged samples: with
-    unknowns "offset" and margins, this case has several solutions of the GLS (already on main without
-    calibration), which serial and MPI runs reach differently."""
+    the serial gains and maps (the lambda step sums over all the ranks), with flags and margins filled
+    with the conditional mean. The default min_pol_rcond: with 0, the few nearly degenerate pixels of
+    these short data converge slowly, at different rates in the serial and MPI runs."""
     from pysanepic import CalibrationParameters, Gaps, GLSParameters, make_maps
     from test_mapmaker import _ecm_data
 
     comm = MPI.COMM_WORLD
     nside = 16
     data, _ = _ecm_data(nside, 60_000, 10.0, [1.01, 0.99, 1.005, 0.995])
-    data = [dataclasses.replace(d, flags=None, tod=np.where(d.flags, d.tod - 1e5, d.tod)) for d in data[:3]]  # with 4 ranks, one has no data
-    gaps = Gaps(margin_fill="conditional_mean", refill_iterations=6)
+    data = data[:3]  # with 4 ranks, one has no data
+    gaps = Gaps(unknowns="offset", fill="conditional_mean", margin_fill="conditional_mean", refill_iterations=6)
     kw = dict(coordinates="E", calibration=CalibrationParameters(method="ecm", gain_period_s=np.inf),
-              params=GLSParameters(chunk_s=1200.0, pad_s=300.0, gaps=gaps, tol=1e-20, min_pol_rcond=0.0))
+              params=GLSParameters(chunk_s=1200.0, pad_s=300.0, gaps=gaps, tol=1e-20))
     res = make_maps(data[comm.rank :: comm.size], nside, comm=comm, **kw)
     gains = comm.gather(res.gains)
     if comm.rank == 0:
@@ -187,7 +213,7 @@ def test_calibration_ecm_mpi():
         seen = ref.maps != hp.UNSEEN
         assert np.array_equal(res.maps != hp.UNSEEN, seen)
         diff = np.abs(res.maps[seen] - ref.maps[seen]).max() / np.abs(ref.maps[seen]).max()
-        assert diff < 1e-5, diff  # 2e-6: the rounding of the gains over the refills, as test_calibration_mpi
+        assert diff < 1e-10, diff
         print(f"ecm MPI {comm.size} ranks: gains {[float(g[0]) for g in ref.gains]}, max rel diff of the maps {diff:.1e}")
 
 
@@ -634,6 +660,7 @@ def test_node_shared_map():
 if __name__ == "__main__":
     test_mpi_matches_serial()
     test_make_maps_mpi_padding()
+    test_qu_only_mpi()
     test_flag_refills_mpi()
     test_make_maps_mpi_subpixel_sky_model()
     test_more_ranks_than_pixels()
