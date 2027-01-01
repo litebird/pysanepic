@@ -7,6 +7,8 @@ margins matter). Runs:
 
 - known_zero, known_refill: true gains, margins of zeros (Gaps()) or refills with conditional means;
 - linear: margins of zeros, the flagged samples marginalized;
+- known_extrapolate, linear_extrapolate (not in the default --runs): as known_zero and linear, with
+  Gaps(margin_fill="extrapolate"), without refills;
 - ecm: the gains fitted in the refills.
 
 known_* separate what the margins change in the maps from what the calibration does. Rank 0 prints
@@ -109,7 +111,8 @@ def main():
         p.add_argument(f"--{name}", type=float, default=default)
     for name, default in dict(nside=128, detectors=8, seed=0, refills=400).items():
         p.add_argument(f"--{name}", type=int, default=default)
-    p.add_argument("--runs", nargs="+", default=["known_zero", "known_refill", "linear", "ecm"])
+    p.add_argument("--runs", nargs="+", choices=["known_zero", "known_extrapolate", "known_refill", "linear", "linear_extrapolate", "ecm"],
+                   default=["known_zero", "known_refill", "linear", "ecm"])
     p.add_argument("--out", required=True)
     p.add_argument("--verbose", action="store_true")
     args = p.parse_args()
@@ -122,7 +125,8 @@ def main():
     results = {"args": vars(args), "ranks": size}
     for run in args.runs:
         known = run.startswith("known")
-        gaps = zero if run in ("known_zero", "linear") else refill
+        gaps = (Gaps(margin_fill="extrapolate") if run.endswith("_extrapolate") else
+                zero if run in ("known_zero", "linear") else refill)
         cal = None if known else CalibrationParameters(gain_period_s=np.inf, **(
             dict(method="ecm") if run == "ecm" else dict(n_iter=10, gain_tol=1e-8)))
         dets = [dataclasses.replace(d, tod=d.tod / g - d.dipole, dipole=None) for d, g in zip(data, mine)] if known else data
@@ -149,7 +153,7 @@ def main():
         out = dict(seconds=seconds, converged=bool(res.converged), iterations=res.iterations, solves=getattr(res, "solve_iterations", None),
                    calibration_iterations=res.calibration_iterations, fsky=float(seen.mean()), cl=cl.tolist(),
                    rms_uk=(diff[:, seen].std(axis=1) * 1e6).tolist())
-        line = f"{run:13s} {seconds:7.1f} s converged {res.converged}"
+        line = f"{run:18s} {seconds:7.1f} s converged {res.converged}"
         if g is not None:
             e = g / gains - 1
             out.update(gains=g.tolist(), gain_error=e.tolist())
