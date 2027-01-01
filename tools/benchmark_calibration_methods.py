@@ -81,7 +81,7 @@ def build(args):
     dipole = solar @ np.array(hp.pix2vec(args.nside, np.arange(12 * args.nside**2)))
     truth = sky.copy()
     truth[0] += dipole
-    gains = 1 + 0.01 * np.random.default_rng([args.seed, 999]).normal(size=args.detectors)
+    gains = 1 + (0.0 if args.unit_gains else 0.01) * np.random.default_rng([args.seed, 999]).normal(size=args.detectors)
     model = OneOverFNoise(net_ukrts=args.net, fknee_hz=args.fknee, alpha=args.alpha, fmin_hz=args.fmin)
     data = []
     t = np.arange(n) / args.fs
@@ -114,6 +114,7 @@ def main():
     p.add_argument("--runs", nargs="+", choices=["known_zero", "known_extrapolate", "known_refill", "linear", "linear_extrapolate", "ecm"],
                    default=["known_zero", "known_refill", "linear", "ecm"])
     p.add_argument("--out", required=True)
+    p.add_argument("--unit_gains", action="store_true", help="true gains of 1, the starting point of the fits")
     p.add_argument("--verbose", action="store_true")
     args = p.parse_args()
 
