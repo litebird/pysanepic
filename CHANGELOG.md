@@ -18,7 +18,7 @@
   `CalibrationParameters(method="ecm")` (one gain per `DetectorData`, normalized by
   the orbital dipole, `lambda_step=True` for the step along the degeneracy of
   the gains and the maps, C++ `-x`; the refills stop when also the gains
-  change by less than `gain_tol`, default `0.1 sqrt(tol)`), and `Gaps.first_guess`, the maps m'
+  change by less than `gain_tol`, default `0.3 sqrt(tol)`), and `Gaps.first_guess`, the maps m'
   subtracted before the fills of the first solve (C++ `-V`). The refills now
   reuse the GLS of the previous one (only the noise weights change) and the
   preconditioner of the conditional fills uses fast FFT lengths: the same

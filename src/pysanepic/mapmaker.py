@@ -795,7 +795,7 @@ class CalibrationParameters:
         large refill_iterations: the gains need many more refills than the
         maps. The refills stop when the residual after one PCG iteration is
         <= GLSParameters.tol and the largest relative change of a gain is
-        <= gain_tol (None: 0.1 sqrt(GLSParameters.tol)): that residual hardly
+        <= gain_tol (None: 0.3 sqrt(GLSParameters.tol)): that residual hardly
         depends on the gain common to all detectors. MapResult.converged is
         True only if both are met. The gains
         returned are those of the last maps. Not with sky_model,
@@ -1380,7 +1380,7 @@ def _make_maps_refill(data, nside, coordinates, params, comm, nthreads, verbose,
     used = gains  # those of the last solve
     stalled, change, changes = False, np.inf, []  # changes: of the gains, in the refills with the residual <= tol
     fitted, pcg = False, None
-    gain_tol = calibration.gain_tol if ecm and calibration.gain_tol is not None else 0.1 * np.sqrt(params.tol)
+    gain_tol = calibration.gain_tol if ecm and calibration.gain_tol is not None else 0.3 * np.sqrt(params.tol)
     sol = None
     counts, fills, bb = [res.iterations], [res.fill_iterations], info["bb"]
     lam = 1.0

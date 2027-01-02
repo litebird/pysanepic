@@ -448,7 +448,8 @@ fits. The gains need many more refills than the maps (tens, not two): set
 `refill_tol` and a large `refill_iterations`, and check
 `MapResult.converged`. The refills stop when the residual after one PCG
 iteration is ≤ `tol` and no gain changes by more than
-`CalibrationParameters.gain_tol` (relative; default $0.1\sqrt{\texttt{tol}}$).
+`CalibrationParameters.gain_tol` (relative; default $0.3\sqrt{\texttt{tol}}$; with a steep 1/f noise, a larger one saves
+refills that change the gains much less than the noise).
 The residual alone is not enough: it hardly depends on the gain common to all
 detectors, which only the orbital dipole fixes, and with the acceleration it
 reaches `tol` before this gain has converged. Below `tol`, the rule of the

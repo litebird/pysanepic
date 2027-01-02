@@ -880,7 +880,7 @@ def test_calibration_ecm_gain_tol():
     error = [np.abs(np.array([x[0] for x in r.gains]) - true).max() for r in res]
     assert all(r.converged for r in res)
     assert res[0].calibration_iterations < res[1].calibration_iterations < 2 * res[0].calibration_iterations
-    assert error[1] < 5e-7 and error[1] < 0.1 * error[0], error
+    assert error[1] < 1.5e-6 and error[1] < 0.2 * error[0], error
     # not reached: not converged
     short = dataclasses.replace(params, gaps=dataclasses.replace(_ECM_GAPS, refill_iterations=res[0].calibration_iterations))
     r = make_maps(data, 16, coordinates="E", params=short, calibration=CalibrationParameters(method="ecm", gain_period_s=np.inf))
