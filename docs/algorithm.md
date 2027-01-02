@@ -185,7 +185,12 @@ model or the true-residual acceptance criterion; it can be disabled with
 With `refill_iterations`, the missing samples with a conditional mean are
 filled again after each solve from the TOD minus the sky of its maps, with
 no unknowns (their offsets removed), and the PCG restarts from the previous
-solution: an EM algorithm that converges to the GLS without them.
+solution: an EM algorithm that converges to the GLS without them. It is a
+fixed-point iteration $u \leftarrow F(u)$ of the maps (and of the gains of the
+ECM calibration), which Anderson acceleration (`refill_acceleration`) makes
+faster: with $f = F(u) - u$ and $\Delta$ the differences between the last
+refills, the next $u$ is $F(u) - \Delta F\,c$, with the $c$ that minimizes
+$\lvert f - \Delta f\,c\rvert$.
 
 ## Calibration
 
@@ -219,6 +224,23 @@ In noiseless tests the iterations converge as
 $3\times10^{-4} \to 3\times10^{-8} \to 5\times10^{-15}$.
 `gain_tol` stops the iterations when the largest $|\delta g|$ (a maximum over
 the MPI processes) is below it.
+
+With `method="ecm"`, the gains (one per `DetectorData`) are not unknowns of the
+PCG but are fitted between the [refills](parameters.md#refills), an
+expectation conditional maximization. Each refill fills the missing samples
+with the current gains and maps and solves for the maps of $d/g - D$, with the
+weights $g^2 N^{-1}$. Then, with $Y$ the filled TOD in the units of $d$ and
+$s = P m + D$ (0 in the missing samples),
+
+$$g = \frac{s^T N^{-1} Y}{s^T N^{-1} s}$$
+
+for each `DetectorData`, and with `lambda_step` a common factor of all of them,
+
+$$\lambda = \frac{\sum g\,D^T N^{-1} (Y - g\,P m)}{\sum g^2\,D^T N^{-1} D},$$
+
+with $g \leftarrow \lambda g$ and $m \leftarrow m / \lambda$: $g\,P m$ does not
+change, so only $D$ fixes $\lambda$, along the direction in which the fits
+converge slowly.
 
 ## Sky model and templates
 
@@ -267,7 +289,7 @@ of $A x = e_j$ ($\Pi e_j$), one PCG solve per shared amplitude
   (`margin_fill="conditional_mean"`, the C++ `-q 2`), and refills from the
   TOD minus the previous maps without margin offsets
   (`refill_iterations`, the C++ `-y`, with `refill_tol`, the inverse of the
-  C++ `-Y`);
+  C++ `-Y`) and their acceleration (`refill_acceleration`, not in the C++);
 - flagged samples (the C++ code reads the options `-g` and `-M` but does
   not use them; it has `-G` for the runs of flagged samples filled as the
   margins, `Gaps(unknowns="offset", fill="conditional_mean")`);

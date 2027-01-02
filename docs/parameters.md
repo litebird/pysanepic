@@ -415,7 +415,62 @@ that residual is not 2 times below the one of 20 refills earlier
 (`MapResult.converged` is then `False`). `refill_iterations` is then a
 maximum. The residuals of every solve are divided by $\lvert b\rvert^2$ of the first one, as SANEPIC's
 `var00`. The refills read the data `refill_iterations + 1` times and are
-not available with calibration, `sky_model`, templates or sub-pixel terms.
+not available with `sky_model`, templates, sub-pixel terms or calibration,
+except the ECM calibration below.
+
+With many refills (runs of flagged samples, a steep 1/f noise) each one
+corrects only a few per cent of the remaining error. From the fourth refill,
+`refill_acceleration` (default 5) therefore starts each one from a
+combination of that number of previous refills (Anderson acceleration) of
+the maps, and of the gains of the ECM calibration below. The maps at
+convergence are the same. On one year of 8 detectors with
+$f_\text{knee}$ = 0.1 Hz, α = 2 and 5 % of flagged samples, 24 refills
+instead of 91, and with the ECM 37 instead of 118, stopped by stagnation. The
+memory is about twice that number of maps, shared among the MPI processes;
+0 gives the plain refills of the C++.
+
+`Gaps(first_guess=maps)` (C++ `-V`) gives the maps $m'$ of the first solve,
+e.g. a dipole: its fills are then from the TOD minus $P m'$, so that they
+hold less sky signal; the next refills use the previous maps as before.
+
+`CalibrationParameters(method="ecm")` (C++ `-r`) fits one gain per
+`DetectorData` inside the refills, an expectation conditional maximization: each
+refill fills the missing samples with the gains of the previous one, solves
+the maps of the TOD calibrated by $1/g$, then fits the gains on the filled
+TOD, normalized by the orbital dipole (`DetectorData.dipole`, needed). With
+`lambda_step=True` (default, C++ `-x`) a step along the degeneracy of a
+common scale of the gains and of the maps follows each fit, which makes the
+absolute gain converge in far fewer refills. It needs
+`Gaps.refill_iterations`, `gain_period_s=np.inf`, and with flagged samples
+`Gaps(unknowns="offset", fill="conditional_mean")`; `MapResult.gains` has
+the gains (those of the last maps) and `calibration_iterations` the number of
+fits. The gains need many more refills than the maps (tens, not two): set
+`refill_tol` and a large `refill_iterations`, and check
+`MapResult.converged`. The refills stop when the residual after one PCG
+iteration is ≤ `tol` and no gain changes by more than
+`CalibrationParameters.gain_tol` (relative; default $0.3\sqrt{\texttt{tol}}$; with a steep 1/f noise, a larger one saves
+refills that change the gains much less than the noise).
+The residual alone is not enough: it hardly depends on the gain common to all
+detectors, which only the orbital dipole fixes, and with the acceleration it
+reaches `tol` before this gain has converged. Below `tol`, the rule of the
+stagnation applies to the change of the gains.
+
+When to use it, on one year of 8 simulated detectors with constant gains:
+with α = 1 and $f_\text{knee}$ = 0.1 Hz, in chunks of 24 h, both methods give
+the same gains (common error ≤ 3·10⁻⁴) and maps, and `"linear"` is about twice
+as fast. With α = 2, the gains of `"linear"` have common errors of up to
+several per cent, with margins of zeros or extrapolated, those of `"ecm"`
+1.6·10⁻³ rms and at most 4·10⁻³ over 14 noise realizations, without a
+significant mean, and its maps much less noise at large scales
+(`tools/benchmark_calibration_methods.py`).
+
+```python
+gaps = Gaps(unknowns="offset", fill="conditional_mean", margin_fill="conditional_mean",
+            refill_iterations=400, refill_tol=1 / 30, fill_tol=1e-16, fill_maxiter=5000,
+            first_guess=dipole_maps)
+res = make_maps(data, nside, params=GLSParameters(gaps=gaps),
+                calibration=CalibrationParameters(method="ecm", gain_period_s=np.inf))
+```
 
 ### Random seeds and MPI
 

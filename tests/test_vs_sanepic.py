@@ -9,6 +9,7 @@ or SANEPIC_BIN points to a sanepic executable; maps must agree with the C++ ones
 Run with: pytest tests/   (or: python tests/test_vs_sanepic.py)
 """
 
+import dataclasses
 import os
 import subprocess
 import sys
@@ -185,7 +186,8 @@ def test_matches_cpp_flags_inpaint_iterations(reduce):
         extra = ["-S", "2"] + (["-Y", f"{reduce:g}"] if reduce else [])
         counts, _ = _run_cpp_refills(exe, d, margin, niter, *extra)
         gaps = Gaps(unknowns="offset", fill="conditional_mean", margin_fill="conditional_mean",
-                    refill_iterations=niter, refill_tol=1 / reduce if reduce else None)
+                    refill_iterations=niter, refill_tol=1 / reduce if reduce else None,
+                    refill_acceleration=0)
         params = GLSParameters(chunk_s=NS / fs, pad_s=margin / fs, gaps=gaps, preconditioner="jacobi", min_pol_rcond=0.0, tol=1e-15)
         res = make_maps(_detectors(d, "_f"), NSIDE, coordinates="E", params=params)
         last = len(counts) - 1
@@ -223,7 +225,7 @@ def test_matches_cpp_refill_stagnation():
         counts, out = _run_cpp_refills(exe, d, margin, niter, "-S", str(niter), "-Y", "30", "-T", str(tol),
                                        "-t", str(maxiter), "-Q", str(fill_tol))
         gaps = Gaps(unknowns="offset", fill="conditional_mean", margin_fill="conditional_mean",
-                    refill_iterations=niter, refill_tol=1 / 30, fill_tol=fill_tol)
+                    refill_iterations=niter, refill_tol=1 / 30, refill_acceleration=0, fill_tol=fill_tol)
         params = GLSParameters(chunk_s=NS / fs, pad_s=margin / fs, gaps=gaps, preconditioner="jacobi",
                                min_pol_rcond=0.0, tol=tol, maxiter=maxiter)
         res = make_maps(_detectors(d, "_f"), NSIDE, coordinates="E", params=params)
@@ -238,6 +240,76 @@ def test_matches_cpp_refill_stagnation():
     diff = maps - ref
     diff[0][seen] -= diff[0][seen].mean()  # the I monopole is (almost) unconstrained
     assert np.abs(diff).max() < 1e-5 * np.abs(ref).max(), np.abs(diff).max(axis=1)
+
+
+def _add_gains_and_orbital_dipole(d, gains):
+    """data_<det>.bi becomes g (data + o), with o an orbital-like dipole (the
+    direction of each sample on a velocity turning 3 times over the run, not
+    fixed on the sky), written to orbdip_<det> as the C++ -r reads it; the
+    first guess guess_<I|Q|U> (C++ -V, Gaps.first_guess) is the input I, 0 in
+    Q and U. Returns the dipole of each detector."""
+    n = NS * NSEG
+    ra, dec = (np.fromfile(f"{d}/pointings_{c}.bi") for c in ("ra", "dec"))
+    b = np.array([np.cos(dec) * np.cos(ra), np.cos(dec) * np.sin(ra), np.sin(dec)])
+    # a velocity turning 3 times over the run in the plane of the spin axis (which turns once), tilted: along
+    # the spin axis it would give a constant, degenerate with the I monopole
+    turn = 2 * np.pi * 3 * np.arange(n) / n
+    o = 3.0 * (b[0] * np.cos(turn) + b[1] * np.sin(turn) + 0.5 * b[2])  # co-pointed detectors: the same dipole
+    dipoles = []
+    for det, g in zip(DETS, gains):
+        o.tofile(f"{d}/orbdip_{det}")
+        tod = np.fromfile(f"{d}/data_{det}.bi")
+        (g * (tod + o)).tofile(f"{d}/data_{det}.bi")
+        dipoles.append(o)
+    sky = np.load(f"{d}/truth.npz")["sky"]
+    for c, m in zip("IQU", (sky[0], np.zeros_like(sky[1]), np.zeros_like(sky[2]))):
+        m.astype(np.float64).tofile(f"{d}/guess_{c}")
+    return dipoles
+
+
+def test_matches_cpp_ecm_gains():
+    """The gains fitted in the global iterations (C++ -r 1 -R 1 -x 1 -V,
+    CalibrationParameters(method="ecm", lambda_step=True), Gaps.first_guess),
+    with flags and margins inpainted: both codes stop at the same global
+    iteration with the same gains and maps."""
+    from pysanepic import CalibrationParameters
+
+    exe = os.environ.get("SANEPIC_BIN", ROOT / "cpp/sanepic")
+    if not Path(exe).exists():
+        pytest.skip(f"{exe} not found")
+    niter, margin, fs, gains = 60, 512, 19.0, [1.01, 0.99]
+    with tempfile.TemporaryDirectory() as d:
+        _simulate(d)
+        dipoles = _add_gains_and_orbital_dipole(d, gains)
+        _add_flags(d)
+        counts, out = _run_cpp_refills(exe, d, margin, niter, "-S", str(niter), "-Y", "30", "-r", "1", "-R", "1",
+                                       "-x", "1", "-V", f"{d}/guess_%s")
+        gaps = Gaps(unknowns="offset", fill="conditional_mean", margin_fill="conditional_mean",
+                    refill_iterations=niter, refill_tol=1 / 30, refill_acceleration=0, first_guess=np.fromfile(f"{d}/guess_I"))
+        params = GLSParameters(chunk_s=NS / fs, pad_s=margin / fs, gaps=gaps, preconditioner="jacobi",
+                               min_pol_rcond=0.0, tol=1e-15)
+        dets = [dataclasses.replace(x, dipole=o) for x, o in zip(_detectors(d, "_f"), dipoles)]
+        res = make_maps(dets, NSIDE, coordinates="E", params=params,
+                        calibration=CalibrationParameters(method="ecm", gain_period_s=np.inf, gain_tol=np.inf))  # the stop of the C++
+        ref = np.array([read_map(f"{d}/map_{c}_ref_{len(counts)}", NSIDE) for c in "IQU"])
+    cpp_gains = {}
+    for line in out.splitlines():
+        if line.startswith("Gain det ") and " after lambda: " in line:
+            cpp_gains[int(line.split()[2])] = float(line.rsplit(" ", 1)[1])
+    fitted = np.array([g[0] for g in res.gains])
+    cpp = np.array([cpp_gains[k] for k in range(len(DETS))])
+    print(f"PCG iterations python {res.solve_iterations}, C++ {counts}; gains python {fitted}, C++ {cpp}")
+    assert len(counts) - 1 < niter and res.converged, counts  # stopped by the criterion, not the limit
+    assert len(res.solve_iterations) == len(counts), (res.solve_iterations, counts)
+    assert np.abs(fitted - cpp).max() < 1e-7, (fitted, cpp)
+    maps = np.where(res.maps == hp.UNSEEN, 0.0, res.maps)
+    assert np.array_equal(maps != 0, ref != 0)
+    seen = ref[0] != 0
+    diff = maps - ref
+    diff[0][seen] -= diff[0][seen].mean()  # the I monopole is (almost) unconstrained
+    # ~1.4e-5: after ~20 global iterations the PCG paths part in a few nearly degenerate pixels (Q/U solved
+    # everywhere, as in the C++); the gains still agree to ~3e-8
+    assert np.abs(diff).max() < 3e-5 * np.abs(ref).max(), np.abs(diff).max(axis=1)
 
 
 def test_block_preconditioner():
