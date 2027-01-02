@@ -867,6 +867,26 @@ def test_calibration_ecm():
     assert np.abs(np.array([x[0] for x in guessed.gains]) - true).max() < np.abs(np.array([x[0] for x in lam[0].gains]) - true).max()
 
 
+def test_calibration_ecm_gain_tol():
+    """The refills of the ECM stop when also the gains have converged: with the acceleration, the residual
+    of the maps alone reaches tol before the gain common to all the detectors (noiseless)."""
+    from pysanepic import CalibrationParameters
+
+    true = np.array([1.01, 0.99, 1.005, 0.995])
+    data, _ = _ecm_data(16, 120_000, 10.0, true)
+    params = GLSParameters(chunk_s=1200.0, pad_s=300.0, gaps=_ECM_GAPS, tol=1e-12, min_pol_rcond=0.0, angle_dtype=np.float64)
+    res = [make_maps(data, 16, coordinates="E", params=params,
+                     calibration=CalibrationParameters(method="ecm", gain_period_s=np.inf, gain_tol=t)) for t in (np.inf, None)]
+    error = [np.abs(np.array([x[0] for x in r.gains]) - true).max() for r in res]
+    assert all(r.converged for r in res)
+    assert res[0].calibration_iterations < res[1].calibration_iterations < 2 * res[0].calibration_iterations
+    assert error[1] < 5e-7 and error[1] < 0.1 * error[0], error
+    # not reached: not converged
+    short = dataclasses.replace(params, gaps=dataclasses.replace(_ECM_GAPS, refill_iterations=res[0].calibration_iterations))
+    r = make_maps(data, 16, coordinates="E", params=short, calibration=CalibrationParameters(method="ecm", gain_period_s=np.inf))
+    assert not r.converged
+
+
 def test_calibration_ecm_returned_gains(monkeypatch):
     """The gains returned are those of the returned maps, also far from convergence (then not converged)."""
     from pysanepic import CalibrationParameters, mapmaker
@@ -933,8 +953,8 @@ def test_calibration_ecm_parameters():
         CalibrationParameters(method="ecm")
     with pytest.raises(ValueError, match="mask"):
         CalibrationParameters(method="ecm", gain_period_s=np.inf, mask=np.ones(12))
-    with pytest.raises(ValueError, match="gain_tol, n_iter"):
-        CalibrationParameters(method="ecm", gain_period_s=np.inf, gain_tol=1e-6, n_iter=5)
+    with pytest.raises(ValueError, match="does not use n_iter"):
+        CalibrationParameters(method="ecm", gain_period_s=np.inf, n_iter=5)
     with pytest.raises(ValueError, match="first_guess"):
         Gaps(margin_fill="conditional_mean", first_guess=np.zeros(12))
     nside, n, fs = 8, 12_000, 10.0

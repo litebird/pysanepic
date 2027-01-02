@@ -370,9 +370,9 @@ class MapResult:
     iterations : number of PCG iterations.
     converged : whether norm(r)^2 / norm(b)^2 < tol was reached; False if the
         refills stopped by stagnation (Gaps.refill_tol). With
-        CalibrationParameters(method="ecm"), also False if the last refill
-        started above tol (after one PCG iteration): the maps, so the gains,
-        were still changing.
+        CalibrationParameters(method="ecm"), also False if the maps or the
+        gains were still changing in the last refill: it started above tol
+        (after one PCG iteration), or a gain changed by more than gain_tol.
     residuals : norm(r)^2 / norm(b)^2 at each iteration. With calibration,
         iterations, converged and residuals are those of the last GLS solve.
     gains : with calibration, the gains of the DetectorData of this rank (in
@@ -727,7 +727,7 @@ class CalibrationParameters:
         less constrained (periods with a weak dipole), and much slower with
         samples left out of some fits only (see mask): gain_tol stops on the
         worst period. MapResult.calibration_iterations has the number of
-        iterations done.
+        iterations done. With method "ecm", see there.
     mask : HEALPix map (nside and coordinates of the output maps), 1 (True)
         for pixels used and 0 (False) for pixels left out of the gain fit, as
         the usual masks (combine them with a product), or None: all pixels.
@@ -789,12 +789,15 @@ class CalibrationParameters:
         the first gains: it gives the starting point (m', g'). D fixes the
         normalization of the gains (it must contain the orbital dipole; the
         solar dipole stays in the maps). One gain per DetectorData
-        (gain_period_s inf); n_iter, gain_tol, mask, prior, tol and
+        (gain_period_s inf); n_iter, mask, prior, tol and
         covariance_fixed_gains are not used (refill_iterations, refill_tol
         and the stopping rules of the refills apply); give refill_tol and a
         large refill_iterations: the gains need many more refills than the
-        maps, and MapResult.converged is True only if the residual after one
-        PCG iteration of the last refill is <= GLSParameters.tol. The gains
+        maps. The refills stop when the residual after one PCG iteration is
+        <= GLSParameters.tol and the largest relative change of a gain is
+        <= gain_tol (None: 0.1 sqrt(GLSParameters.tol)): that residual hardly
+        depends on the gain common to all detectors. MapResult.converged is
+        True only if both are met. The gains
         returned are those of the last maps. Not with sky_model,
         templates or DetectorGroup; with flagged samples, needs
         Gaps(unknowns="offset", fill="conditional_mean").
@@ -827,7 +830,6 @@ class CalibrationParameters:
                 raise ValueError("CalibrationParameters(method='ecm') has one gain per DetectorData: gain_period_s=np.inf")
             unused = [k for k, v in (("mask", self.mask), ("prior", self.prior), ("tol", self.tol)) if v is not None]
             unused += ["covariance_fixed_gains"] if self.covariance_fixed_gains else []
-            unused += ["gain_tol"] if self.gain_tol is not None else []
             unused += ["n_iter"] if self.n_iter != type(self).n_iter else []
             if unused:
                 raise ValueError(f"CalibrationParameters(method='ecm') does not use {', '.join(unused)}")
@@ -1313,6 +1315,7 @@ def make_maps(data, nside, coordinates="G", params=None, comm=None, nthreads=Non
     return res
 
 
+_ECM_EXTRA_TOL = 1e-3  # of GLSParameters.tol: the PCG of the refills done only for the gains to converge
 _REFILL_STALL_PASSES, _REFILL_STALL_FACTOR = 20, 2.0  # refill_tol: stagnation rule, as the C++ -Y
 
 
@@ -1331,7 +1334,8 @@ def _make_maps_refill(data, nside, coordinates, params, comm, nthreads, verbose,
     the start of the PCG and the gains of each refill are combined with those
     of the previous ones (_Acceleration).
 
-    With `calibration` (method "ecm"), each solve uses the TOD calibrated
+    With `calibration` (method "ecm"), the refills stop only if also the
+    gains have converged (CalibrationParameters.gain_tol). Each solve uses the TOD calibrated
     with the current gains g' (D subtracted) and N^-1 weighted by g'^2, and
     comes after the fit of the gains on the previous maps, with their filled
     data (_ecm_gains): the gains returned are those of the last maps. Before
@@ -1373,6 +1377,10 @@ def _make_maps_refill(data, nside, coordinates, params, comm, nthreads, verbose,
     res, x, info = sol.result(), sol.m, sol.info
     acceleration = _Acceleration(gaps.refill_acceleration, comm) if gaps.refill_acceleration else None
     gls = None  # that of the last refill
+    used = gains  # those of the last solve
+    stalled, change, changes = False, np.inf, []  # changes: of the gains, in the refills with the residual <= tol
+    fitted, pcg = False, None
+    gain_tol = calibration.gain_tol if ecm and calibration.gain_tol is not None else 0.1 * np.sqrt(params.tol)
     sol = None
     counts, fills, bb = [res.iterations], [res.fill_iterations], info["bb"]
     lam = 1.0
@@ -1382,8 +1390,9 @@ def _make_maps_refill(data, nside, coordinates, params, comm, nthreads, verbose,
         state["tod"], state["spans"] = _filled_chunks(data, nside, coordinates, params, comm, nthreads, prior)
     first = []  # with refill_tol, the residual after one PCG iteration of each refill
     for k in range(gaps.refill_iterations):
-        if ecm:
+        if ecm and not fitted:
             lam = fit_gains(res)
+        fitted = False
         prev = np.where(res.maps == hp.UNSEEN, 0.0, res.maps) / lam
         if lam != 1.0:
             x = x / lam
@@ -1393,7 +1402,8 @@ def _make_maps_refill(data, nside, coordinates, params, comm, nthreads, verbose,
                 x, gains = mixed
                 prev = gls._freeze(gls._healpix(x, nside, 0.0))
         gls = None
-        sol = solve(refill_maps=prev, x0=x, bb=bb)
+        used = gains
+        sol = solve(refill_maps=prev, x0=x, bb=bb, pcg=pcg)
         new, x, info, gls = sol.result(), sol.m, sol.info, sol.gls
         sol = None
         counts.append(new.iterations)
@@ -1405,26 +1415,44 @@ def _make_maps_refill(data, nside, coordinates, params, comm, nthreads, verbose,
             print(f"refill {k + 1}: {new.iterations} PCG iterations, rms change of the maps "
                   + " / ".join(f"{c:.3e}" for c in change))
         res = new
-        if gaps.refill_tol and (len(new.residuals) < 2 or new.residuals[1] <= params.tol):
+        start = new.residuals[min(1, len(new.residuals) - 1)]  # after one PCG iteration
+        change = 0.0
+        if ecm and start <= params.tol:
+            # this residual hardly depends on the gain common to all the detectors: also the gains must have
+            # converged. If not, more refills, with a PCG beyond tol (it would leave the maps as they are),
+            # and a limit to its iterations, as it may be out of reach
+            lam, fitted = fit_gains(new), True
+            change = max((abs(g / u - 1) for g, u in zip(gains, used)), default=0.0)
+            change = change if comm is None else max(comm.allgather(change))
             if verbose and root:
-                print(f"refill {k + 1}: residual {new.residuals[min(1, len(new.residuals) - 1)]:.3e} "
+                print(f"refill {k + 1}: largest relative change of the gains {change:.3e} (gain_tol {gain_tol:.1e})")
+            if gaps.refill_tol:
+                pcg = (_ECM_EXTRA_TOL * params.tol, 10 * max(counts[1:]))
+        if gaps.refill_tol and start <= params.tol and change <= gain_tol:
+            if verbose and root:
+                print(f"refill {k + 1}: residual {start:.3e} "
                       f"after one PCG iteration <= tol: the last one")
             break
         if gaps.refill_tol:
-            first.append(new.residuals[1])
+            # with the residual <= tol, only the gains are still converging: the same rule on their change
+            what, values = ("residual", first) if start > params.tol else ("change of the gains", changes)
+            values.append(start if start > params.tol else change)
             n = _REFILL_STALL_PASSES
-            if len(first) > n and first[-1] > first[-1 - n] / _REFILL_STALL_FACTOR:  # the same rule as the C++ -Y
+            if len(values) > n and values[-1] > values[-1 - n] / _REFILL_STALL_FACTOR:  # the same rule as the C++ -Y
+                stalled = True
                 res.converged = False  # even if the PCG of this refill reached tol
                 if verbose and root:
-                    print(f"refill {k + 1}: residual {first[-1]:.3e} after one PCG iteration not {_REFILL_STALL_FACTOR:g} times below "
-                          f"that of {n} refills earlier ({first[-1 - n]:.3e}): the last one, not converged")
+                    after = " after one PCG iteration" if what == "residual" else ""
+                    print(f"refill {k + 1}: {what} {values[-1]:.3e}{after} not {_REFILL_STALL_FACTOR:g} times below "
+                          f"that of {n} refills earlier ({values[-1 - n]:.3e}): the last one, not converged")
                 break
     res.solve_iterations = counts
     res.fill_iterations = max(fills)
     if ecm:
-        # not only the PCG of the last refill: the maps (so the gains) no longer change
-        res.converged = bool(res.converged and (len(res.residuals) < 2 or res.residuals[1] <= params.tol))
-        res.gains = [np.array([g]) for g in gains]
+        # not only the PCG of the last refill: the maps and the gains no longer change
+        start = res.residuals[min(1, len(res.residuals) - 1)]
+        res.converged = bool(not stalled and res.residuals[-1] <= params.tol and start <= params.tol and change <= gain_tol)
+        res.gains = [np.array([g]) for g in used]
         res.calibration = calibration
         res.calibration_iterations = len(counts) - 1
     return res
@@ -2274,7 +2302,7 @@ class _ChunkBuilder:
 
 
 def _make_maps(data, nside, coordinates, params, comm, nthreads, verbose, fit=None, refill_maps=None, x0=None, bb=None,
-               first_guess=None, state=None):
+               first_guess=None, state=None, pcg=None):
     """Solve make_maps with the current estimates in `fit` (a _Fit, or None),
     which are updated; returns a _Solution, whose result() makes the maps. In the
     calibration iterations after the first, the GLS of the first one is
@@ -2286,7 +2314,8 @@ def _make_maps(data, nside, coordinates, params, comm, nthreads, verbose, fit=No
     previous refill, reused (the same chunks and pixels) with the noise
     weights of this one, its preconditioner kept (only the speed of the
     PCG), and it gets the GLS of this refill and, if it has the key "tod",
-    the filled chunks ("tod", "spans")."""
+    the filled chunks ("tod", "spans"). `pcg`: (tol, maxiter) of the PCG
+    instead of those of `params`."""
     settings = params._gls_settings(nside)
     nthreads = resolve_nthreads(nthreads)
     npix = 12 * nside * nside
@@ -2355,7 +2384,8 @@ def _make_maps(data, nside, coordinates, params, comm, nthreads, verbose, fit=No
     # a looser tolerance in the first calibration iterations (CalibrationParameters.tol), not in the final maps
     tol = fit.tol if fit is not None and fit.fit and fit.tol is not None else params.tol
     rtol = params.gaps.refill_tol if refill_maps is not None else None  # the refills only
-    m, info = gls.solve(tod_c, x0=x0, tol=tol, maxiter=params.maxiter, verbose=verbose, flags0=flags0, rtol=rtol, bb=bb)
+    tol, maxiter = (tol, params.maxiter) if pcg is None else pcg
+    m, info = gls.solve(tod_c, x0=x0, tol=tol, maxiter=maxiter, verbose=verbose, flags0=flags0, rtol=rtol, bb=bb)
     t3 = time.perf_counter()
     if state is not None:
         if "tod" in state:  # CalibrationParameters "ecm": the data of the fit of the gains

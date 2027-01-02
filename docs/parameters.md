@@ -446,8 +446,13 @@ absolute gain converge in far fewer refills. It needs
 the gains (those of the last maps) and `calibration_iterations` the number of
 fits. The gains need many more refills than the maps (tens, not two): set
 `refill_tol` and a large `refill_iterations`, and check
-`MapResult.converged`, which is `True` only if the last refill started with a
-residual (after one PCG iteration) ≤ `tol`.
+`MapResult.converged`. The refills stop when the residual after one PCG
+iteration is ≤ `tol` and no gain changes by more than
+`CalibrationParameters.gain_tol` (relative; default $0.1\sqrt{\texttt{tol}}$).
+The residual alone is not enough: it hardly depends on the gain common to all
+detectors, which only the orbital dipole fixes, and with the acceleration it
+reaches `tol` before this gain has converged. Below `tol`, the rule of the
+stagnation applies to the change of the gains.
 
 When to use it, on one year of 8 simulated detectors with constant gains:
 with α = 1 and $f_\text{knee}$ = 0.1 Hz, in chunks of 24 h, both methods give

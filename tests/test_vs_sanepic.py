@@ -290,7 +290,7 @@ def test_matches_cpp_ecm_gains():
                                min_pol_rcond=0.0, tol=1e-15)
         dets = [dataclasses.replace(x, dipole=o) for x, o in zip(_detectors(d, "_f"), dipoles)]
         res = make_maps(dets, NSIDE, coordinates="E", params=params,
-                        calibration=CalibrationParameters(method="ecm", gain_period_s=np.inf))
+                        calibration=CalibrationParameters(method="ecm", gain_period_s=np.inf, gain_tol=np.inf))  # the stop of the C++
         ref = np.array([read_map(f"{d}/map_{c}_ref_{len(counts)}", NSIDE) for c in "IQU"])
     cpp_gains = {}
     for line in out.splitlines():

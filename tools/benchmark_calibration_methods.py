@@ -94,7 +94,8 @@ def build(args):
         pol = np.radians(45.0 * (k // 2 % 2) + 90.0 * (k % 2))  # pairs at 0/90 and 45/135 deg
         angle = psi + pol
         tod = truth[0, pix] + truth[1, pix] * np.cos(2 * angle) + truth[2, pix] * np.sin(2 * angle) + orb
-        tod = gains[k] * tod + noise_tod(n, args.fs, args.net, args.fknee, args.alpha, args.fmin, rng)
+        noise = noise_tod(n, args.fs, args.net, args.fknee, args.alpha, args.fmin, rng)
+        tod = gains[k] * tod + (0 if args.noiseless else noise)
         flags = np.zeros(n, bool)
         for s0 in rng.integers(0, n - 60, int(args.flagged * n / 30.5)):
             flags[s0 : s0 + rng.integers(1, 61)] = True
@@ -115,6 +116,9 @@ def main():
                    default=["known_zero", "known_refill", "linear", "ecm"])
     p.add_argument("--out", required=True)
     p.add_argument("--unit_gains", action="store_true", help="true gains of 1, the starting point of the fits")
+    p.add_argument("--noiseless", action="store_true", help="signal only, with the same noise weights")
+    p.add_argument("--gain_tol", type=float, help="of the ecm (default: that of CalibrationParameters)")
+    p.add_argument("--fill_tol", type=float, default=1e-12)
     p.add_argument("--verbose", action="store_true")
     args = p.parse_args()
 
@@ -122,14 +126,15 @@ def main():
     mine = gains[rank :: size]
     zero = Gaps()
     refill = Gaps(unknowns="offset", fill="conditional_mean", margin_fill="conditional_mean", refill_iterations=args.refills,
-                  refill_tol=1 / 30, refill_acceleration=args.acceleration, first_guess=dipole)
+                  refill_tol=1 / 30, refill_acceleration=args.acceleration, first_guess=dipole,
+                  fill_tol=args.fill_tol, fill_maxiter=5000)
     results = {"args": vars(args), "ranks": size}
     for run in args.runs:
         known = run.startswith("known")
         gaps = (Gaps(margin_fill="extrapolate") if run.endswith("_extrapolate") else
                 zero if run in ("known_zero", "linear") else refill)
         cal = None if known else CalibrationParameters(gain_period_s=np.inf, **(
-            dict(method="ecm") if run == "ecm" else dict(n_iter=10, gain_tol=1e-8)))
+            dict(method="ecm", gain_tol=args.gain_tol) if run == "ecm" else dict(n_iter=10, gain_tol=1e-8)))
         dets = [dataclasses.replace(d, tod=d.tod / g - d.dipole, dipole=None) for d, g in zip(data, mine)] if known else data
         if comm is not None:
             comm.Barrier()
