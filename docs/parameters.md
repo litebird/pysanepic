@@ -425,7 +425,7 @@ combination of that number of previous refills (Anderson acceleration) of
 the maps, and of the gains of the ECM calibration below. The maps at
 convergence are the same. On one year of 8 detectors with
 $f_\text{knee}$ = 0.1 Hz, α = 2 and 5 % of flagged samples, 24 refills
-instead of 91, and 26 instead of 118, stopped by stagnation, with the ECM. The
+instead of 91, and with the ECM 37 instead of 118, stopped by stagnation. The
 memory is about twice that number of maps, shared among the MPI processes;
 0 gives the plain refills of the C++.
 
