@@ -330,8 +330,8 @@ gaps = Gaps(
     unknowns=None,
     fill="conditional_draw",      # or "conditional_mean", without random noise
     seed=42,
-    fill_tol=1e-12,
-    fill_maxiter=1000,
+    fill_tol=None,                # default: GLSParameters.tol / 10
+    fill_maxiter=5000,
     fill_preconditioner="sine",   # None: plain CG for comparison
 )
 result = make_maps(data, nside, params=GLSParameters(gaps=gaps), sky_model=initial.maps)
@@ -357,8 +357,9 @@ each.
 Weights must be finite and positive except for an optional zero DC weight.
 With zero DC, a fully missing detector over the complete FFT grid has no
 proper conditional distribution and raises ValueError. Failure to converge
-raises RuntimeError. `Gaps.fill_tol` and `fill_maxiter` control the fill CG,
-whereas `GLSParameters.tol` and `maxiter` control the map PCG. They and
+raises RuntimeError. `Gaps.fill_tol` (default `GLSParameters.tol / 10`, 10
+times below the tolerance of the map PCG) and `fill_maxiter` (default 5000)
+control the fill CG, whereas `GLSParameters.tol` and `maxiter` control the map PCG. They and
 `fill_preconditioner` are for the conditional fills: values other than the
 defaults otherwise raise ValueError. `fill_preconditioner="sine"` (default)
 uses positive definite blocks for the individual runs: runs longer than 32
@@ -369,6 +370,10 @@ correlations between runs and detectors, while the **CG operator keeps the
 full GLS precision**, including common modes and FFT extension. This
 follows the [sine-transform preconditioning approach](https://arxiv.org/abs/1404.5332).
 Both stop on the true, unpreconditioned squared relative residual.
+An explicit `fill_tol` should be at most `GLSParameters.tol`, and preferably
+10 times below: fills less accurate than the map PCG keep it from reaching its
+tolerance, and the refills stagnate (with fills at 1e-12 and a PCG at 1e-15,
+one-year runs with flags plateau near 1e-15).
 
 A single draw frozen during the map PCG is not exact GLS marginalization or a
 Gibbs map sampler. `unknowns="sample"` remains the exact reference.

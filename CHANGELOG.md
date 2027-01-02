@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- The CG of the conditional fills stops by default 10 times below the
+  tolerance of the map PCG: `Gaps.fill_tol=None` is `GLSParameters.tol / 10`
+  (was 1e-12), and `Gaps.fill_maxiter` is 5000 (was 1000), so that the fills
+  do not limit the maps. With a fill tolerance of 1e-12 and a PCG of 1e-15,
+  one-year runs with flags plateau near 1e-15 and stop on stagnation. The C++
+  SANEPIC `-Q` is by default `-T / 10`, and `-U` 5000.
 - The refills with `refill_tol` stop on stagnation after more than 20
   refills (was 5): the residual after one PCG iteration is not 2 times below
   that of 20 refills earlier. On one year of data with flags and the orbital

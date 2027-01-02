@@ -158,8 +158,8 @@ params = GLSParameters(gaps=Gaps(
     unknowns=None,
     fill="conditional_draw",     # "conditional_mean" is deterministic
     seed=42,
-    fill_tol=1e-12,
-    fill_maxiter=1000,
+    fill_tol=None,               # default: GLSParameters.tol / 10
+    fill_maxiter=5000,
     fill_preconditioner="sine",  # default; None disables preconditioning
 ))
 # sky_estimate is a prior model or preliminary map, in the output coordinates
