@@ -159,8 +159,8 @@ using namespace std;
 
 // -Q, -U: tolerance and maximum of iterations of the CG of the inpainting (margins and flags),
 // as Gaps.fill_tol and Gaps.fill_maxiter of pysanepic
-static double inpaintTol = 1e-12;
-static long inpaintMaxIter = 1000;
+static double inpaintTol = 0;  // -Q; 0: StopCriterium / 10
+static long inpaintMaxIter = 5000;
 
 void usage(char *name)
 {
@@ -212,8 +212,8 @@ void usage(char *name)
   cerr << "-Y <factor>            With -y: in each global iteration (after the first map), the PCG stops as soon as its criterion is this factor below its value at the start of the iteration (or at -T); the first global iteration whose criterion at iter = 0 reaches -T is the last one, or whose criterion at iter = 0 is not 2 times below its value 20 global iterations before (stagnation); -y is then only a maximum" << endl;
   cerr << "-T <stop criterion>    The PCG stops when the squared residual relative to the first one is below the specified value. Default is 1e-15" << endl;
   cerr << "-t <max iterations>    Maximum number of PCG iterations. Default is 2000" << endl;
-  cerr << "-Q <tolerance>         With -q 2 or -G: the CG of the inpainting stops when its squared residual is below this value times that of its right-hand side. Default is 1e-12" << endl;
-  cerr << "-U <max iterations>    With -q 2 or -G: maximum number of iterations of the CG of the inpainting. Default is 1000" << endl;
+  cerr << "-Q <tolerance>         With -q 2 or -G: the CG of the inpainting stops when its squared residual is below this value times that of its right-hand side. Default is 10 times below the tolerance of the PCG (-T / 10)" << endl;
+  cerr << "-U <max iterations>    With -q 2 or -G: maximum number of iterations of the CG of the inpainting. Default is 5000" << endl;
   cerr << "-W <prior map>         With -q 2: the margins are the inpainting of d - P m', m' read from the maps given by this printf format (%s -> I, Q, U; full HEALPix RING maps of doubles, as written by SANEPIC), and the margin pixels are fixed to 0" << endl;
   cerr << "-V <first-guess map>   As -W, but m' (e.g. a first estimate of the dipole) is used only for the inpainting of the first PCG, and the margin pixels stay free (to be used with -y)" << endl;
   exit(1);
@@ -489,6 +489,7 @@ int main(int argc, char *argv[])
       usage(argv[0]);
     }
   }
+  if (inpaintTol <= 0) inpaintTol = StopCriterium / 10;  // -Q default
 
   if (pfile == 0)
     dirfilep = dirfile.c_str();

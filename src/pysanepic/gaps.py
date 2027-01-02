@@ -180,8 +180,11 @@ class Gaps:
         The residuals of every solve are divided by the norm(b)^2 of the
         first one. Fewer PCG iterations for the same maps.
     fill_tol, fill_maxiter : squared relative residual threshold (default
-        1e-12) and maximum number of iterations (default 1000) of the CG of
-        each conditional fill; failure raises RuntimeError.
+        None: GLSParameters.tol / 10, 10 times below that of the PCG of the
+        maps, so that the fills do not limit it) and maximum number of
+        iterations (default 5000) of the CG of each conditional fill; failure
+        raises RuntimeError. An explicit fill_tol should be at most GLSParameters.tol
+        (fills less accurate than the PCG make the refills stagnate).
         MapResult.fill_iterations has the largest number used.
     fill_preconditioner : of that CG, "sine" (default: own-noise DST-I
         blocks for the runs of more than 32 samples, the diagonal for the
@@ -201,8 +204,8 @@ class Gaps:
     margin_fill: str = "zero"
     refill_iterations: int = 0
     refill_tol: float | None = None
-    fill_tol: float = 1e-12
-    fill_maxiter: int = 1000
+    fill_tol: float | None = None
+    fill_maxiter: int = 5000
     fill_preconditioner: str | None = "sine"
     seed: int = 0
 
@@ -232,7 +235,8 @@ class Gaps:
         if r and self.fill == "conditional_draw":
             raise ValueError("Gaps.refill_iterations is not possible with fill='conditional_draw' (a new draw at "
                              "each solve does not converge)")
-        _validate_fill_solve(self.fill_tol, self.fill_maxiter, "Gaps.fill_tol, fill_maxiter")
+        _validate_fill_solve(0.1 if self.fill_tol is None else self.fill_tol, self.fill_maxiter,  # None: checked with GLSParameters.tol
+                             "Gaps.fill_tol, fill_maxiter")
         _one_of("Gaps.fill_preconditioner", self.fill_preconditioner, ("sine", None))
         s = self.seed
         if isinstance(s, (bool, np.bool_)) or not isinstance(s, (int, np.integer)) or s < 0:
@@ -488,11 +492,12 @@ def _chunk_fill(gaps, k, tod, flagged, masked, m, rng=None, prior=None, nfft=Non
     return entry, _Fill(k, tod, prior, missing, write, m, nfft, weights, entry, draw)
 
 
-def _run_fills(tasks, gaps, nthreads):
+def _run_fills(tasks, gaps, nthreads, tol):
     """Run the conditional fills `tasks`, lists of _Fill (one chunk, or the
     chunks of a DetectorGroup at the same times) with the common modes of
     the group ((coupling, mode_psd), or None): one CG per task, the tasks
-    over `nthreads` threads (one task: the threads inside its CG). Returns
+    over `nthreads` threads (one task: the threads inside its CG), each CG
+    to `tol`. Returns
     [(k, entry)] and the largest number of CG iterations."""
     def run(task, threads):
         fills, modes = task
@@ -503,7 +508,7 @@ def _run_fills(tasks, gaps, nthreads):
         coupling, mode_psd = (None, None) if modes is None else modes
         filled, info = conditional_gap_fill(
             np.stack([c[0] for c in circles]), missing, np.stack([f.weights for f in fills]),
-            draw=fills[0].rng is not None, rng=fills[0].rng, tol=gaps.fill_tol, maxiter=gaps.fill_maxiter,
+            draw=fills[0].rng is not None, rng=fills[0].rng, tol=tol, maxiter=gaps.fill_maxiter,
             fft_length=fills[0].nfft, coupling=coupling, mode_psd=mode_psd, nthreads=threads,
             preconditioner=gaps.fill_preconditioner,
         )

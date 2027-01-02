@@ -1713,6 +1713,7 @@ class _ChunkBuilder:
     def __init__(self, nside, coordinates, params, comm, nthreads, fit, refill_maps=None):
         self.nside, self.coordinates, self.params, self.nthreads, self.fit = nside, coordinates, params, nthreads, fit
         self.gaps = params.gaps
+        self.fill_tol = params.gaps.fill_tol if params.gaps.fill_tol is not None else params.tol / 10
         # the refills (Gaps.refill_iterations): the maps m' of the previous solve ((npol, npix), 0 where
         # unseen), the conditional means filled from the TOD minus P m', without unknowns
         self.refill_maps = refill_maps
@@ -1795,7 +1796,7 @@ class _ChunkBuilder:
         if not tasks:
             return
         with self.timings.phase("conditional fills"):
-            done, iterations = _run_fills(tasks, self.gaps, self.nthreads)
+            done, iterations = _run_fills(tasks, self.gaps, self.nthreads, self.fill_tol)
         for k, entry in done:
             self.tod[k] = entry
         self.fill_iterations = max(iterations, self.fill_iterations or 0)

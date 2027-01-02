@@ -167,7 +167,8 @@ def _fill_one(gaps, tod, m, w, nfft, flags=None, prior=None):
     from pysanepic.gaps import _chunk_fill, _run_fills
 
     entry, fill = _chunk_fill(gaps, 0, tod, flags, None, m, prior=prior, nfft=nfft, weights=w)
-    return entry if fill is None else _run_fills([([fill], None)], gaps, 1)[0][0][1]
+    tol = 1e-12 if gaps.fill_tol is None else gaps.fill_tol  # None: GLSParameters.tol / 10, no GLS here
+    return entry if fill is None else _run_fills([([fill], None)], gaps, 1, tol)[0][0][1]
 
 
 def test_conditional_fill_with_a_prior():
@@ -334,7 +335,8 @@ def test_refill_tol_stagnation():
     data = noise_data(rng, nside, random_sky(rng, nside), fs, chunk, 6, lambda f: 1 + (0.5 / f) ** 2, 1e-6)
 
     def solve(refills, refill_tol, tol=1e-40):
-        gaps = Gaps(margin_fill="conditional_mean", refill_iterations=refills, refill_tol=refill_tol)
+        # the fills to 1e-12: the default, tol / 10, is not reachable either
+        gaps = Gaps(margin_fill="conditional_mean", refill_iterations=refills, refill_tol=refill_tol, fill_tol=1e-12)
         return make_maps(data, nside, coordinates="E", params=GLSParameters(
             chunk_s=chunk / fs, pad_s=50.0, gaps=gaps, tol=tol, maxiter=100,
             min_pol_rcond=1e-3))  # no Q/U in the pixels that hardly constrain them
